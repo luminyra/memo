@@ -22,7 +22,8 @@
 // Loader does not return are remembered until their TTL expires; with
 // Config.StaleWhileRevalidate, an expired value is served while it is
 // reloaded in the background. Config.MaxConcurrentLoads caps the number of
-// Loader calls running at once. Every load finishes its waiters however the
+// Loader calls running at once; a Loader that reads its own cache with the
+// context it received is not held back by that cap. Every load finishes its waiters however the
 // Loader ends: a panic reaches the waiting callers as a [conc.Panic].
 //
 // # Behavior

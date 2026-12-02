@@ -378,7 +378,10 @@ func TestShards(t *testing.T) {
 		}
 		return values, nil
 	}
-	c := mustNew(t, Config[int, int]{Capacity: 64, Shards: 4, Loader: loader})
+	// Each shard holds Capacity/Shards entries and keys are spread by a
+	// random seed, so give every shard room for all 40 keys: an eviction
+	// would make the checks below flaky.
+	c := mustNew(t, Config[int, int]{Capacity: 4 * 40, Shards: 4, Loader: loader})
 	for i := range 32 {
 		c.Set(i, i)
 	}
@@ -578,6 +581,95 @@ func TestMaxConcurrentLoads(t *testing.T) {
 		wg.Wait()
 		if p := peak.Load(); p != 2 {
 			t.Fatalf("peak concurrent loads = %d, want 2", p)
+		}
+	})
+}
+
+func TestNestedLoadsSkipTheLimit(t *testing.T) {
+	// The Loader of "outer" holds the only slot and reads "inner" from its
+	// own cache. Without skipping the limit, the inner load would wait for
+	// that slot forever.
+	t.Run("started", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var c *Cache[string, int]
+			c = mustNew(t, Config[string, int]{Capacity: 8, MaxConcurrentLoads: 1, Loader: func(ctx context.Context, keys []string) (map[string]int, error) {
+				if keys[0] == "outer" {
+					v, _, err := c.Get(ctx, "inner")
+					return map[string]int{"outer": v + 1}, err
+				}
+				return map[string]int{keys[0]: 1}, nil
+			}})
+			if v, _, err := c.Get(t.Context(), "outer"); err != nil || v != 2 {
+				t.Fatalf("Get(outer) = %d, %v", v, err)
+			}
+		})
+	})
+
+	// An outside caller has already queued a load of "inner" for the slot
+	// the outer Loader holds; the Loader joins that load.
+	t.Run("joined", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			gate := make(chan struct{})
+			var c *Cache[string, int]
+			c = mustNew(t, Config[string, int]{Capacity: 8, MaxConcurrentLoads: 1, Loader: func(ctx context.Context, keys []string) (map[string]int, error) {
+				if keys[0] == "outer" {
+					<-gate
+					values, err := c.GetMany(ctx, []string{"inner"})
+					return map[string]int{"outer": values["inner"] + 1}, err
+				}
+				return map[string]int{keys[0]: 1}, nil
+			}})
+			outer := make(chan int, 1)
+			go func() {
+				v, _, _ := c.Get(t.Context(), "outer")
+				outer <- v
+			}()
+			synctest.Wait() // the outer load holds the slot
+			inner := make(chan int, 1)
+			go func() {
+				v, _, _ := c.Get(t.Context(), "inner")
+				inner <- v
+			}()
+			synctest.Wait() // the inner load is queued for the slot
+			close(gate)
+			if v := <-outer; v != 2 {
+				t.Errorf("Get(outer) = %d, want 2", v)
+			}
+			if v := <-inner; v != 1 {
+				t.Errorf("Get(inner) = %d, want 1", v)
+			}
+		})
+	})
+}
+
+func TestUnrelatedContextStillWaitsForTheLimit(t *testing.T) {
+	// Only the context a Loader received marks its calls: another cache's
+	// Loader context does not let a load skip this cache's limit.
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var running, peak int
+		var mu sync.Mutex
+		c := mustNew(t, Config[int, int]{Capacity: 8, MaxConcurrentLoads: 1, Loader: func(_ context.Context, keys []int) (map[int]int, error) {
+			mu.Lock()
+			running++
+			peak = max(peak, running)
+			mu.Unlock()
+			<-release
+			mu.Lock()
+			running--
+			mu.Unlock()
+			return map[int]int{keys[0]: keys[0]}, nil
+		}})
+		other := mustNew(t, Config[int, int]{Capacity: 1, Loader: func(context.Context, []int) (map[int]int, error) { return nil, nil }})
+		var wg sync.WaitGroup
+		for i := range 3 {
+			wg.Go(func() { _, _, _ = c.Get(other.loading, i) })
+		}
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		if peak != 1 {
+			t.Errorf("%d loads ran at once, want 1", peak)
 		}
 	})
 }

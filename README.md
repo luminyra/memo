@@ -199,7 +199,8 @@ synctest.Test(t, func(t *testing.T) {
 - A `Cache` is safe for concurrent use. Concurrent misses for the same key wait for **one** loader call, and a caller that gives up (its context ends) does not cancel the load for the others.
 - The loader runs with a background context, detached from any single request. A miss whose context has already ended returns `context.Cause(ctx)` without starting a load; cached values are still returned.
 - Every load finishes its waiters however the loader ends. A loader error is returned to each of them; a loader that calls `runtime.Goexit` fails the load with `conc.ErrGoexit`; a loader panic re-panics in the waiting callers as a `conc.Panic` with the original stack, or in the loading goroutine if nobody is waiting.
-- `MaxConcurrentLoads` caps the number of loader calls running at once. Loads beyond the cap queue in arrival order, and their callers can still give up through their contexts.
+- `MaxConcurrentLoads` caps the number of loader calls running at once. Loads beyond the cap queue in arrival order, and their callers can still give up through their contexts. A loader may read other keys from its own cache if it passes on the context it received: those nested loads skip the cap instead of waiting for the slot the loader holds.
+- A background reload under `StaleWhileRevalidate` has no caller waiting for it, so a loader panic there ends the program, like any unrecovered panic.
 - Expired entries are removed lazily, when they are read or evicted, so `Len` may briefly include them.
 - `Peek`, `Has` and `All` read the cache without loading and without changing the eviction order.
 - One mutex protects each shard, one shard by default. Under heavy concurrent use, set `Shards`; see [Performance](#performance).

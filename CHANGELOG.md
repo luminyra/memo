@@ -9,7 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - In-memory cache with LRU, LFU and FIFO eviction, TTL with jitter, batch loaders, `GetMany`, missing-key caching and stale-while-revalidate.
-- `Config.MaxConcurrentLoads` caps the number of loader calls running at once.
+- `Config.MaxConcurrentLoads` caps the number of loader calls running at once. Loads that a loader starts or joins on its own cache, with the context it received, skip the cap, so a loader can read its own cache without deadlocking.
 - Every load finishes its waiters however the loader ends: a loader that calls `runtime.Goexit` fails the load with `conc.ErrGoexit`, and a loader panic re-panics in the waiting callers as a `conc.Panic`, or in the loading goroutine if nobody waits.
 - A miss whose context has already ended returns `context.Cause(ctx)` without starting a load, and a caller that stops waiting gets `context.Cause(ctx)`.
 - Depends on `github.com/luminyra/conc`.

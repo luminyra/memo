@@ -47,12 +47,24 @@ type Config[K comparable, V any] struct {
 	// StaleWhileRevalidate lets Get serve an expired value for up to this
 	// long after its TTL while it is reloaded in the background. It requires
 	// a Loader and a TTL.
+	//
+	// Nobody waits for such a background reload, so a panic in the Loader
+	// during one is raised again on the loading goroutine and, as with any
+	// unrecovered panic, ends the program. A Loader used with this option
+	// should not panic.
 	StaleWhileRevalidate time.Duration
 
 	// MaxConcurrentLoads limits how many Loader calls run at once, so a burst
 	// of misses cannot overload the data source. Further loads queue in
 	// arrival order; their callers keep waiting and may give up through their
 	// own contexts. Zero means no limit.
+	//
+	// A Loader may read other keys from its own cache. When it passes on the
+	// context it received, the loads it starts or joins do not wait for the
+	// limit, since the slot they would wait for may be its own; nested loads
+	// can therefore exceed the limit. A Loader that reads its own cache with
+	// an unrelated context, such as context.Background(), can deadlock once
+	// the limit is reached.
 	MaxConcurrentLoads int
 
 	// Shards splits the cache into this many independently locked parts,
@@ -112,7 +124,22 @@ type call[V any] struct {
 	isFound bool
 	err     error
 	failure *conc.Panic
+	// wait is how the load waits for a slot under MaxConcurrentLoads, shared
+	// by the calls of one Loader call; nil without a limit.
+	wait *slotWait
 }
+
+// slotWait lets callers end a load's wait for a slot. A caller inside a
+// Loader of the same cache ends it when it starts or joins the load: the slot
+// the load waits for may be held by that Loader, which cannot finish before
+// the load does.
+type slotWait struct {
+	ctx  context.Context
+	skip context.CancelFunc
+}
+
+// loadingKey marks the context a Loader receives with its cache.
+type loadingKey struct{}
 
 // Cache is an in-memory cache. Create it with New. A Cache is safe for
 // concurrent use, and concurrent loads of the same key are coalesced into one
@@ -123,6 +150,9 @@ type Cache[K comparable, V any] struct {
 	seed   maphash.Seed
 	shards []shard[K, V]
 	loads  *conc.Semaphore // nil without Config.MaxConcurrentLoads
+	// loading is the context passed to the Loader. It marks calls the
+	// Loader makes to this cache, see slotWait.
+	loading context.Context
 }
 
 type shard[K comparable, V any] struct {
@@ -147,7 +177,35 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	if cfg.MaxConcurrentLoads > 0 {
 		c.loads = conc.NewSemaphore(int64(cfg.MaxConcurrentLoads))
 	}
+	c.loading = context.WithValue(context.Background(), loadingKey{}, c)
 	return c, nil
+}
+
+// isLoading reports whether ctx comes from a Loader of this cache.
+func (c *Cache[K, V]) isLoading(ctx context.Context) bool {
+	owner, _ := ctx.Value(loadingKey{}).(*Cache[K, V])
+	return owner == c
+}
+
+// startLoad returns the in-flight load of key and reports whether the caller
+// must start it. A new load shares wait, or a new one if wait is nil, and
+// startLoad returns the wait it used. A caller from inside a Loader ends the
+// load's wait for a slot. It must be called with sh.mu held.
+func (c *Cache[K, V]) startLoad(ctx context.Context, sh *shard[K, V], key K, wait *slotWait) (*call[V], bool, *slotWait) {
+	cl, isNew := sh.inflight[key], false
+	if cl == nil {
+		isNew = true
+		if wait == nil && c.loads != nil {
+			wctx, skip := context.WithCancel(context.Background())
+			wait = &slotWait{ctx: wctx, skip: skip}
+		}
+		cl = &call[V]{done: make(chan struct{}), wait: wait}
+		sh.inflight[key] = cl
+	}
+	if cl.wait != nil && ctx != nil && c.isLoading(ctx) {
+		cl.wait.skip()
+	}
+	return cl, isNew, wait
 }
 
 func (c *Cache[K, V]) shardFor(key K) *shard[K, V] {
@@ -204,7 +262,7 @@ func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err 
 		sh.mu.Unlock()
 		return value, false, context.Cause(ctx)
 	}
-	cl, isNew := startLoad(sh, key)
+	cl, isNew, _ := c.startLoad(ctx, sh, key, nil)
 	cl.waiters++
 	sh.mu.Unlock()
 	if isNew {
@@ -234,7 +292,8 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 		calls    []*call[V]
 		newKeys  []K // keys whose load this call starts
 		newCalls []*call[V]
-		skipped  bool // a miss was not loaded because ctx had ended
+		wait     *slotWait // shared by the new calls, which load together
+		skipped  bool      // a miss was not loaded because ctx had ended
 	)
 	for _, key := range keys {
 		if _, ok := result[key]; ok || slices.Contains(misses, key) {
@@ -254,7 +313,10 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 			skipped = skipped || c.cfg.Loader != nil
 			continue
 		}
-		cl, isNew := startLoad(sh, key)
+		cl, isNew, w := c.startLoad(ctx, sh, key, wait)
+		if isNew {
+			wait = w
+		}
 		cl.waiters++
 		sh.mu.Unlock()
 		misses, calls = append(misses, key), append(calls, cl)
@@ -314,7 +376,7 @@ func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (value V, isMissing, ok boo
 		return value, isMissing, true
 	case c.cfg.StaleWhileRevalidate > 0 && now < n.expires+int64(c.cfg.StaleWhileRevalidate):
 		sh.store.touch(i)
-		if cl, isNew := startLoad(sh, key); isNew {
+		if cl, isNew, _ := c.startLoad(nil, sh, key, nil); isNew {
 			go c.load([]K{key}, []*call[V]{cl})
 		}
 		return value, isMissing, true
@@ -323,17 +385,6 @@ func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (value V, isMissing, ok boo
 		var zero V
 		return zero, false, false
 	}
-}
-
-// startLoad returns the in-flight load of key and reports whether the caller
-// must start it. It must be called with sh.mu held.
-func startLoad[K comparable, V any](sh *shard[K, V], key K) (*call[V], bool) {
-	if cl, ok := sh.inflight[key]; ok {
-		return cl, false
-	}
-	cl := &call[V]{done: make(chan struct{})}
-	sh.inflight[key] = cl
-	return cl, true
 }
 
 // await waits for cl to finish and returns nil, or returns the cause of ctx
@@ -369,14 +420,17 @@ func leave[K comparable, V any](sh *shard[K, V], cl *call[V]) bool {
 // not fail other callers waiting on the same keys. Every call is finished
 // however the Loader ends, so no caller waits forever.
 func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
-	if c.loads != nil {
-		_ = c.loads.Acquire(context.Background(), 1) // cannot fail without cancellation
-		defer c.loads.Release(1)
+	if w := calls[0].wait; w != nil {
+		defer w.skip() // releases the wait's context
+		// Without a slot when a caller from inside a Loader ended the wait.
+		if c.loads.TryAcquire(1) || c.loads.Acquire(w.ctx, 1) == nil {
+			defer c.loads.Release(1)
+		}
 	}
 	var values map[K]V
 	conc.Run(func() error {
 		var err error
-		values, err = c.cfg.Loader(context.Background(), keys)
+		values, err = c.cfg.Loader(c.loading, keys)
 		return err
 	}, func(err error, p *conc.Panic) {
 		c.finishLoad(keys, calls, values, err, p)
