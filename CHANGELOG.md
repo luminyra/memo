@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-01
+
 ### Added
 
 - In-memory cache with LRU, LFU and FIFO eviction, TTL with jitter, batch loaders, `GetMany`, missing-key caching and stale-while-revalidate.
