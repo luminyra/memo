@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # The CI workflow pins actions by commit SHA; keep the pins current.
+  # The workflows pin actions by commit SHA; keep the pins current.
   - package-ecosystem: github-actions
     directory: /
     schedule:
