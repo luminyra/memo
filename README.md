@@ -11,7 +11,7 @@ memo keeps the results of slow lookups in memory, so your program asks the datab
 
 You give it a function that loads values, and memo takes care of the rest: it remembers results, expires them after a while, evicts old entries when it is full, and makes sure that a hundred concurrent requests for the same key trigger only one load.
 
-- **Read-through loading.** `Get` calls your loader on a miss; `GetMany` loads all missing keys with one call, so a page of 50 users costs one query.
+- **Read-through loading.** `Get` calls your loader on a miss; `GetMany` loads all missing keys with one call, so a page of 50 customers costs one query.
 - **No thundering herd.** Concurrent misses for the same key share a single load.
 - **Freshness controls.** TTL with jitter, caching of "not found" answers, and stale-while-revalidate.
 - **LRU, LFU or FIFO eviction**, chosen with one config field.
@@ -31,7 +31,7 @@ You give it a function that loads values, and memo takes care of the rest: it re
 
 memo is a good fit when the same values are read far more often than they change, for example:
 
-- user profiles, permissions or feature flags looked up on every request,
+- customer profiles, permissions or feature flags looked up on every request,
 - configuration or exchange rates fetched from another service,
 - expensive computations whose results can be reused for a few minutes.
 
@@ -43,11 +43,11 @@ It is an **in-process** cache: each instance of your program has its own copy. I
 go get github.com/luminyra/memo
 ```
 
-memo requires Go 1.27 or later. Its only dependency is [conc](https://github.com/luminyra/conc), another Luminyra library with no dependencies.
+memo requires Go 1.27 or later. It uses the Go standard library and the Luminyra foundation libraries coll, conc and fp.
 
 ## Getting started
 
-The program below caches users that would normally come from a database. Copy it into `main.go` and run it with `go run .`:
+The program below caches customers that would normally come from a database. Copy it into `main.go` and run it with `go run .`:
 
 ```go
 package main
@@ -61,27 +61,30 @@ import (
 	"github.com/luminyra/memo"
 )
 
-type User struct {
+type Customer struct {
 	ID   int
 	Name string
 }
 
-// loadUsers stands in for a query such as
-// SELECT id, name FROM users WHERE id IN (...).
-func loadUsers(ctx context.Context, ids []int) (map[int]User, error) {
+// loadCustomers stands in for a query such as
+// SELECT id, name FROM customers WHERE id IN (...).
+func loadCustomers(_ context.Context, ids []int) (map[int]Customer, error) {
 	fmt.Println("query database:", ids)
-	users := make(map[int]User, len(ids))
+	names := map[int]string{1: "alice", 2: "bob", 3: "carol"}
+	customers := make(map[int]Customer, len(ids))
 	for _, id := range ids {
-		users[id] = User{ID: id, Name: fmt.Sprintf("user-%d", id)}
+		if name, ok := names[id]; ok {
+			customers[id] = Customer{ID: id, Name: name}
+		}
 	}
-	return users, nil
+	return customers, nil
 }
 
 func main() {
-	users, err := memo.New(memo.Config[int, User]{
-		Capacity: 10_000,          // keep at most 10,000 users in memory
-		TTL:      5 * time.Minute, // reload a user after five minutes
-		Loader:   loadUsers,       // called on a cache miss
+	customers, err := memo.New(memo.Config[int, Customer]{
+		Capacity: 10_000,          // keep at most 10,000 customers in memory
+		TTL:      5 * time.Minute, // reload a customer after five minutes
+		Loader:   loadCustomers,   // called on a cache miss
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -89,11 +92,11 @@ func main() {
 
 	ctx := context.Background()
 	for range 3 {
-		user, found, err := users.Get(ctx, 42)
+		customer, found, err := customers.Get(ctx, 1)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println(user.Name, found)
+		fmt.Println(customer.Name, found)
 	}
 }
 ```
@@ -101,15 +104,15 @@ func main() {
 The database is queried once; the next two calls are answered from memory:
 
 ```text
-query database: [42]
-user-42 true
-user-42 true
-user-42 true
+query database: [1]
+alice true
+alice true
+alice true
 ```
 
 Three things to notice:
 
-1. **The loader takes a slice of keys** and returns a map. A key missing from the map means "this user does not exist", and `Get` then reports `found == false`.
+1. **The loader takes a slice of keys** and returns a map. A key missing from the map means "this customer does not exist", and `Get` then reports `found == false`.
 2. **`Get` returns `(value, found, err)`.** `err` is the loader's error, or the context's error if you stop waiting.
 3. **Only `Capacity` is required.** Every other `Config` field is optional, and its zero value turns the feature off. `New` checks the whole configuration and returns an error if something does not make sense.
 
@@ -121,19 +124,19 @@ Three things to notice:
 
 ### Load many keys with one query
 
-`GetMany` returns the cached values immediately and loads all the missing keys with **a single** loader call, so a page that shows 50 users costs at most one database round trip:
+`GetMany` returns the cached values immediately and loads all the missing keys with **a single** loader call, so a page that shows 50 customers costs at most one database round trip:
 
 ```go
-found, err := users.GetMany(ctx, []int{1, 2, 3, 404})
-// found has an entry for every user that exists; 404 is simply absent.
+found, err := customers.GetMany(ctx, []int{1, 2, 3, 404})
+// found has an entry for every customer that exists; 404 is simply absent.
 ```
 
 ### Stop asking for keys that do not exist
 
-Without help, a request for a user that does not exist reaches the database every time. `CacheMissing` remembers "not found" answers until their TTL expires:
+Without help, a request for a customer that does not exist reaches the database every time. `CacheMissing` remembers "not found" answers until their TTL expires:
 
 ```go
-memo.Config[int, User]{Capacity: 10_000, TTL: time.Minute, Loader: loadUsers, CacheMissing: true}
+memo.Config[int, Customer]{Capacity: 10_000, TTL: time.Minute, Loader: loadCustomers, CacheMissing: true}
 ```
 
 ### Keep serving while data refreshes
@@ -141,7 +144,7 @@ memo.Config[int, User]{Capacity: 10_000, TTL: time.Minute, Loader: loadUsers, Ca
 With `StaleWhileRevalidate`, an expired value is still returned for a grace period while memo reloads it in the background, so readers never wait for the database once a value has been cached:
 
 ```go
-memo.Config[int, User]{Capacity: 10_000, TTL: time.Minute, Loader: loadUsers, StaleWhileRevalidate: 30 * time.Second}
+memo.Config[int, Customer]{Capacity: 10_000, TTL: time.Minute, Loader: loadCustomers, StaleWhileRevalidate: 30 * time.Second}
 ```
 
 ### Spread out expirations
@@ -149,7 +152,7 @@ memo.Config[int, User]{Capacity: 10_000, TTL: time.Minute, Loader: loadUsers, St
 Entries written at the same moment, for example at startup, would also expire at the same moment and hit the database together. `Jitter` shortens each TTL by a random fraction:
 
 ```go
-memo.Config[int, User]{Capacity: 10_000, TTL: time.Minute, Jitter: 0.1, Loader: loadUsers} // TTLs between 54s and 60s
+memo.Config[int, Customer]{Capacity: 10_000, TTL: time.Minute, Jitter: 0.1, Loader: loadCustomers} // TTLs between 54s and 60s
 ```
 
 ### Scale reads across cores
@@ -157,7 +160,7 @@ memo.Config[int, User]{Capacity: 10_000, TTL: time.Minute, Jitter: 0.1, Loader: 
 One lock protects each shard. When many goroutines use the cache at once, split it:
 
 ```go
-memo.Config[int, User]{Capacity: 100_000, Loader: loadUsers, Shards: runtime.GOMAXPROCS(0)}
+memo.Config[int, Customer]{Capacity: 100_000, Loader: loadCustomers, Shards: runtime.GOMAXPROCS(0)}
 ```
 
 Keys are spread over the shards by hash. Each shard holds `Capacity/Shards` entries and evicts on its own, so eviction order is exact within a shard only.
@@ -175,9 +178,9 @@ Keys are spread over the shards by hash. Each shard holds `Capacity/Shards` entr
 memo also works as a plain key-value cache. Without a `Loader`, `Get` reports `found == false` on a miss and you fill the cache yourself:
 
 ```go
-sessions, _ := memo.New(memo.Config[string, Session]{Capacity: 1_000, TTL: 30 * time.Minute})
-sessions.Set(token, Session{UserID: 42})
-s, found, _ := sessions.Get(ctx, token)
+orders, _ := memo.New(memo.Config[int, string]{Capacity: 1_000, TTL: 30 * time.Minute})
+orders.Set(42, "shipped")
+status, found, _ := orders.Get(ctx, 42)
 ```
 
 ### Test code that depends on time
@@ -229,7 +232,7 @@ Entries live in one slice and link to each other by index, so writes and evictio
 | Read without loading | `Peek`, `Has`, `All`, `Len` |
 | Write and remove | `Set`, `SetWithTTL`, `Delete`, `Purge` |
 
-The [Go package reference](https://pkg.go.dev/github.com/luminyra/memo) documents the API. The programs in [`examples/`](examples) show [batched and coalesced loads](examples/loader/main.go), [eviction policies](examples/policy/main.go), and [concurrent writes to a sharded cache](examples/shards/main.go).
+The [Go package reference](https://pkg.go.dev/github.com/luminyra/memo) documents the API. The [runnable examples](example_test.go) cover batched and coalesced loads, eviction policies, and concurrent inventory writes to a sharded cache. Run them with `make examples`.
 
 ## Versioning
 

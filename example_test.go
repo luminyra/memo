@@ -5,47 +5,97 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/memo"
 )
 
 func Example() {
-	loadUsers := func(_ context.Context, ids []int) (map[int]string, error) {
-		fmt.Println("loading", ids)
-		users := make(map[int]string)
+	customers := map[int]string{1: "alice", 2: "bob", 3: "carol"}
+	loadCustomers := func(_ context.Context, ids []int) (map[int]string, error) {
+		fmt.Println("loading customers", ids)
+		found := make(map[int]string)
 		for _, id := range ids {
-			users[id] = fmt.Sprintf("user-%d", id)
+			if name, ok := customers[id]; ok {
+				found[id] = name
+			}
 		}
-		return users, nil
+		return found, nil
 	}
-
-	cache, err := memo.New(memo.Config[int, string]{Capacity: 100, TTL: time.Minute, Loader: loadUsers})
+	cache, err := memo.New(memo.Config[int, string]{Capacity: 100, TTL: time.Minute, Loader: loadCustomers})
 	if err != nil {
 		panic(err)
 	}
 
-	name, found, _ := cache.Get(context.Background(), 1)
-	fmt.Println(name, found)
-	name, found, _ = cache.Get(context.Background(), 1) // served from the cache
-	fmt.Println(name, found)
+	for range 2 {
+		name, found, err := cache.Get(context.Background(), 1)
+		fmt.Println(name, found, err)
+	}
 	// Output:
-	// loading [1]
-	// user-1 true
-	// user-1 true
+	// loading customers [1]
+	// alice true <nil>
+	// alice true <nil>
+}
+
+func ExampleCache_Get_concurrent() {
+	var loads atomic.Int32
+	load := func(_ context.Context, skus []string) (map[string]int, error) {
+		loads.Add(1)
+		found := make(map[string]int)
+		for _, sku := range skus {
+			if sku == "SKU-A" {
+				found[sku] = 12
+			}
+		}
+		return found, nil
+	}
+	cache, err := memo.New(memo.Config[string, int]{Capacity: 100, Loader: load})
+	if err != nil {
+		panic(err)
+	}
+
+	var readers sync.WaitGroup
+	start := make(chan struct{})
+	for range 10 {
+		readers.Go(func() {
+			<-start
+			if _, _, err := cache.Get(context.Background(), "SKU-A"); err != nil {
+				panic(err)
+			}
+		})
+	}
+	close(start)
+	readers.Wait()
+	fmt.Println("inventory loads:", loads.Load())
+	// Output: inventory loads: 1
 }
 
 func ExampleCache_GetMany() {
-	loadUsers := func(_ context.Context, ids []int) (map[int]string, error) {
+	customers := map[int]string{2: "bob", 3: "carol"}
+	load := func(_ context.Context, ids []int) (map[int]string, error) {
 		fmt.Println("one loader call for", ids)
-		return map[int]string{2: "bob", 3: "carol"}, nil
+		found := make(map[int]string)
+		for _, id := range ids {
+			if name, ok := customers[id]; ok {
+				found[id] = name
+			}
+		}
+		return found, nil
 	}
-	cache, _ := memo.New(memo.Config[int, string]{Capacity: 100, Loader: loadUsers})
+	cache, err := memo.New(memo.Config[int, string]{Capacity: 100, Loader: load})
+	if err != nil {
+		panic(err)
+	}
 	cache.Set(1, "alice")
 
-	users, _ := cache.GetMany(context.Background(), []int{1, 2, 3, 404})
-	for _, id := range slices.Sorted(maps.Keys(users)) {
-		fmt.Println(id, users[id])
+	found, err := cache.GetMany(context.Background(), []int{1, 2, 3, 404})
+	if err != nil {
+		panic(err)
+	}
+	for _, id := range slices.Sorted(maps.Keys(found)) {
+		fmt.Println(id, found[id])
 	}
 	// Output:
 	// one loader call for [2 3 404]
@@ -54,19 +104,62 @@ func ExampleCache_GetMany() {
 	// 3 carol
 }
 
+func ExampleConfig_cacheMissing() {
+	load := func(_ context.Context, skus []string) (map[string]int, error) {
+		fmt.Println("checking inventory for", skus)
+		return nil, nil // no matching products
+	}
+	cache, err := memo.New(memo.Config[string, int]{
+		Capacity: 100, TTL: time.Minute, Loader: load, CacheMissing: true,
+	})
+	if err != nil {
+		panic(err)
+	}
+	for range 2 {
+		_, found, err := cache.Get(context.Background(), "SKU-404")
+		fmt.Println("found:", found, err)
+	}
+	// Output:
+	// checking inventory for [SKU-404]
+	// found: false <nil>
+	// found: false <nil>
+}
+
 func ExamplePolicy() {
 	for _, policy := range []memo.Policy{memo.LRU, memo.LFU, memo.FIFO} {
-		cache, _ := memo.New(memo.Config[string, int]{Capacity: 2, Policy: policy})
-		cache.Set("a", 1)
-		cache.Set("b", 2)
-		cache.Get(context.Background(), "a") // a is now recently and frequently used
-		cache.Set("c", 3)                    // evicts one entry
-
+		cache, err := memo.New(memo.Config[string, int]{Capacity: 3, Policy: policy})
+		if err != nil {
+			panic(err)
+		}
+		cache.Set("SKU-A", 4)
+		cache.Set("SKU-B", 3)
+		cache.Set("SKU-C", 2)
+		// B is read most often, C was read before A, and A was inserted first.
+		for _, sku := range []string{"SKU-B", "SKU-B", "SKU-B", "SKU-C", "SKU-A"} {
+			cache.Get(context.Background(), sku)
+		}
+		cache.Set("SKU-D", 1)
 		kept := slices.Sorted(maps.Keys(maps.Collect(cache.All())))
 		fmt.Println(policy, kept)
 	}
 	// Output:
-	// LRU [a c]
-	// LFU [a c]
-	// FIFO [b c]
+	// LRU [SKU-A SKU-C SKU-D]
+	// LFU [SKU-A SKU-B SKU-D]
+	// FIFO [SKU-B SKU-C SKU-D]
+}
+
+func ExampleConfig_shards() {
+	inventory, err := memo.New(memo.Config[string, int]{Capacity: 64, Shards: 4})
+	if err != nil {
+		panic(err)
+	}
+	var writers sync.WaitGroup
+	for i := range 8 {
+		writers.Go(func() {
+			inventory.Set(fmt.Sprintf("SKU-%d", i), 10)
+		})
+	}
+	writers.Wait()
+	fmt.Println("cached products:", inventory.Len())
+	// Output: cached products: 8
 }
