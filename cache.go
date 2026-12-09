@@ -7,11 +7,12 @@ import (
 	"hash/maphash"
 	"iter"
 	"math/rand/v2"
-	"slices"
 	"sync"
 	"time"
 
+	"github.com/luminyra/coll"
 	"github.com/luminyra/conc"
+	"github.com/luminyra/fp"
 )
 
 // Loader fetches values for keys missing from the cache. Keys absent from the
@@ -120,8 +121,7 @@ func (cfg Config[K, V]) validate() error {
 type call[V any] struct {
 	done    chan struct{}
 	waiters int // callers still waiting, protected by the lock of the key's shard
-	value   V
-	isFound bool
+	value   fp.Option[V]
 	err     error
 	failure *conc.Panic
 	// wait is how the load waits for a slot under MaxConcurrentLoads, shared
@@ -250,9 +250,10 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err error) {
 	sh := c.shardFor(key)
 	sh.mu.Lock()
-	if v, isMissing, ok := c.lookup(sh, key); ok {
+	if entry, ok := c.lookup(sh, key); ok {
 		sh.mu.Unlock()
-		return v, !isMissing, nil
+		v, found := entry.Get()
+		return v, found, nil
 	}
 	if c.cfg.Loader == nil {
 		sh.mu.Unlock()
@@ -275,7 +276,8 @@ func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err 
 	if cl.failure != nil {
 		panic(*cl.failure)
 	}
-	return cl.value, cl.isFound, cl.err
+	v, found := cl.value.Get()
+	return v, found, cl.err
 }
 
 // GetMany returns the values found for keys. Misses are loaded with a single
@@ -296,14 +298,14 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 		skipped  bool      // a miss was not loaded because ctx had ended
 	)
 	for _, key := range keys {
-		if _, ok := result[key]; ok || slices.Contains(misses, key) {
+		if _, ok := result[key]; ok {
 			continue
 		}
 		sh := c.shardFor(key)
 		sh.mu.Lock()
-		if v, isMissing, ok := c.lookup(sh, key); ok {
+		if entry, ok := c.lookup(sh, key); ok {
 			sh.mu.Unlock()
-			if !isMissing {
+			if v, found := entry.Get(); found {
 				result[key] = v
 			}
 			continue
@@ -319,10 +321,17 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 		}
 		cl.waiters++
 		sh.mu.Unlock()
+		// Index claimed keys in the result map while collecting the batch.
+		var pending V
+		result[key] = pending
 		misses, calls = append(misses, key), append(calls, cl)
 		if isNew {
 			newKeys, newCalls = append(newKeys, key), append(newCalls, cl)
 		}
+	}
+	// Only completed hits belong in partial results on cancellation or failure.
+	for _, key := range misses {
+		delete(result, key)
 	}
 	if len(newKeys) > 0 {
 		go c.load(newKeys, newCalls)
@@ -332,10 +341,11 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 	}
 
 	var errs []error
-	for i, cl := range calls {
-		err := await(ctx, c.shardFor(misses[i]), cl)
+	for i, key := range misses {
+		cl := calls[i]
+		err := await(ctx, c.shardFor(key), cl)
 		if err != nil || cl.failure != nil {
-			for j := i + 1; j < len(calls); j++ {
+			for j := i + 1; j < len(misses); j++ {
 				leave(c.shardFor(misses[j]), calls[j])
 			}
 			if err != nil {
@@ -343,14 +353,14 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 			}
 			panic(*cl.failure)
 		}
-		switch {
-		case cl.err != nil:
-			if !slices.Contains(errs, cl.err) {
-				errs = append(errs, cl.err)
-			}
-		case cl.isFound:
-			result[misses[i]] = cl.value
+		if cl.err != nil {
+			errs = append(errs, cl.err)
+		} else if v, found := cl.value.Get(); found {
+			result[key] = v
 		}
+	}
+	if len(errs) > 1 {
+		errs = coll.Uniq(errs)
 	}
 	return result, errors.Join(errs...)
 }
@@ -358,32 +368,31 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 // lookup returns the usable value for key and records the use. An expired
 // entry is still usable inside the stale-while-revalidate window, and a
 // reload is started for it. lookup must be called with sh.mu held.
-func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (value V, isMissing, ok bool) {
+func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (fp.Option[V], bool) {
 	i, ok := sh.store.lookup(key)
 	if !ok {
-		return value, false, false
+		return fp.None[V](), false
 	}
 	n := &sh.store.nodes[i]
-	value, isMissing = n.value, n.isMissing
+	entry := fp.OptionOf(n.value, !n.isMissing)
 	if n.expires == 0 { // no TTL: skip reading the clock
 		sh.store.touch(i)
-		return value, isMissing, true
+		return entry, true
 	}
 	now := c.now()
 	switch {
 	case now < n.expires:
 		sh.store.touch(i)
-		return value, isMissing, true
+		return entry, true
 	case c.cfg.StaleWhileRevalidate > 0 && now < n.expires+int64(c.cfg.StaleWhileRevalidate):
 		sh.store.touch(i)
 		if cl, isNew, _ := c.startLoad(nil, sh, key, nil); isNew {
 			go c.load([]K{key}, []*call[V]{cl})
 		}
-		return value, isMissing, true
+		return entry, true
 	default:
 		sh.store.removeAt(i)
-		var zero V
-		return zero, false, false
+		return fp.None[V](), false
 	}
 }
 
@@ -467,7 +476,7 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 			default:
 				sh.store.remove(key)
 			}
-			cl.value, cl.isFound = v, ok
+			cl.value = fp.OptionOf(v, ok)
 		}
 		isObserved = isObserved || cl.waiters > 0
 		close(cl.done)

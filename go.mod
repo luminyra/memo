@@ -2,4 +2,8 @@ module github.com/luminyra/memo
 
 go 1.27
 
-require github.com/luminyra/conc v0.1.0
+require (
+	github.com/luminyra/coll v0.1.0
+	github.com/luminyra/conc v0.1.0
+	github.com/luminyra/fp v0.1.0
+)

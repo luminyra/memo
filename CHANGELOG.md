@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Planned version: v0.1.1.
+
+### Changed
+
+- Use coll and fp internally for batch error deduplication and optional results. The public API is unchanged.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
