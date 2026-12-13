@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+Released as `v0.2.0`.
+
 ### Added
 
 - `Config.LoadTimeout` bounds each Loader call, so a stuck data source cannot hold a key's load, or a `MaxConcurrentLoads` slot, forever.
