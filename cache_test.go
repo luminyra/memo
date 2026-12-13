@@ -791,6 +791,44 @@ func TestGetManyReloadsStaleKeysTogether(t *testing.T) {
 	})
 }
 
+func TestOnLoadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		boom := errors.New("boom")
+		var fail atomic.Bool
+		type report struct {
+			keys []string
+			err  error
+		}
+		reports := make(chan report, 4)
+		c := mustNew(t, Config[string, int]{
+			Capacity: 10, TTL: time.Minute, StaleWhileRevalidate: time.Minute,
+			Loader: func(context.Context, []string) (map[string]int, error) {
+				if fail.Load() {
+					panic(boom)
+				}
+				return map[string]int{"k": 1}, nil
+			},
+			OnLoadError: func(keys []string, err error) { reports <- report{keys, err} },
+		})
+		c.Get(t.Context(), "k")
+		fail.Store(true)
+		time.Sleep(90 * time.Second)
+		// The background reload panics with nobody waiting: OnLoadError
+		// takes it instead of the program ending.
+		if v, _, _ := c.Get(t.Context(), "k"); v != 1 {
+			t.Fatalf("stale Get = %d", v)
+		}
+		synctest.Wait()
+		r := <-reports
+		if _, ok := errors.AsType[conc.Panic](r.err); !ok || !errors.Is(r.err, boom) || !slices.Equal(r.keys, []string{"k"}) {
+			t.Fatalf("OnLoadError(%v, %v), want the panic for k", r.keys, r.err)
+		}
+		if v, ok := c.Peek("k"); ok {
+			t.Fatalf("Peek = %d after a failed reload; the stale value must expire", v)
+		}
+	})
+}
+
 func TestLoadTimeoutAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32

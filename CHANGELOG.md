@@ -10,6 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `Config.LoadTimeout` bounds each Loader call, so a stuck data source cannot hold a key's load, or a `MaxConcurrentLoads` slot, forever.
 - `Cache.Close` cancels running Loader calls with the cause `ErrClosed` and makes later loads fail with `ErrClosed` without calling the Loader. Stored entries stay readable and writable.
+- `Config.OnLoadError` reports every failed load, including background reloads that no caller waits for. With it set, a Loader panic during such a reload is reported instead of ending the program.
 
 ### Changed
 
