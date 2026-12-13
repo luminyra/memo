@@ -749,3 +749,43 @@ func TestSetWithTTLEdges(t *testing.T) {
 		}
 	})
 }
+
+func TestGetManyReloadsStaleKeysTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls, maxBatch atomic.Int64
+		var round atomic.Int32
+		c := mustNew(t, Config[int, int32]{Capacity: 1000, TTL: time.Minute, StaleWhileRevalidate: time.Minute,
+			Loader: func(_ context.Context, keys []int) (map[int]int32, error) {
+				calls.Add(1)
+				maxBatch.Store(max(maxBatch.Load(), int64(len(keys))))
+				r := round.Load()
+				out := make(map[int]int32, len(keys))
+				for _, k := range keys {
+					out[k] = r
+				}
+				return out, nil
+			}})
+		keys := make([]int, 100)
+		for i := range keys {
+			keys[i] = i
+		}
+		if _, err := c.GetMany(t.Context(), keys); err != nil {
+			t.Fatal(err)
+		}
+		calls.Store(0)
+		maxBatch.Store(0)
+		round.Store(1)
+		time.Sleep(90 * time.Second) // expired, inside the revalidation window
+		got, err := c.GetMany(t.Context(), append(keys, 100))
+		if err != nil || len(got) != 101 || got[0] != 0 || got[100] != 1 {
+			t.Fatalf("GetMany = %d values, %v; want the stale values and the loaded miss", len(got), err)
+		}
+		synctest.Wait()
+		if calls.Load() != 1 || maxBatch.Load() != 101 {
+			t.Fatalf("loader calls %d, largest batch %d; want one call for the 100 stale keys and the miss", calls.Load(), maxBatch.Load())
+		}
+		if v, _ := c.Peek(50); v != 1 {
+			t.Fatalf("Peek after the reload = %d, want 1", v)
+		}
+	})
+}

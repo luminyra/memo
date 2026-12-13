@@ -9,6 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **Behavior change:** `SetWithTTL` with a negative TTL treats the value as already expired: it stores nothing and removes the key. Before, a negative TTL stored the value forever, so `SetWithTTL(k, v, time.Until(expiry))` with a past expiry never expired.
+- `GetMany` reloads the expired keys it serves under `StaleWhileRevalidate` with a single Loader call, together with its misses, instead of one Loader call per key.
 - `New` and `Purge` no longer reserve index space for the whole `Capacity` up front, so a large `Capacity` set as a safety limit costs memory only as entries arrive; `Purge` keeps the memory already in use for reuse.
 
 ### Fixed

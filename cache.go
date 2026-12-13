@@ -54,6 +54,9 @@ type Config[K comparable, V any] struct {
 	// during one is raised again on the loading goroutine and, as with any
 	// unrecovered panic, ends the program. A Loader used with this option
 	// should not panic.
+	//
+	// GetMany reloads the expired keys it serves with a single Loader call,
+	// together with its misses.
 	StaleWhileRevalidate time.Duration
 
 	// MaxConcurrentLoads limits how many Loader calls run at once, so a burst
@@ -275,8 +278,15 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err error) {
 	sh := c.shardFor(key)
 	sh.mu.Lock()
-	if entry, ok := c.lookup(sh, key); ok {
+	if entry, ok, reload := c.lookup(sh, key); ok {
+		var cl *call[V]
+		if reload {
+			cl, reload, _ = c.startLoad(nil, sh, key, nil)
+		}
 		sh.mu.Unlock()
+		if reload {
+			go c.load([]K{key}, []*call[V]{cl})
+		}
 		v, found := entry.Get()
 		return v, found, nil
 	}
@@ -328,7 +338,12 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 		}
 		sh := c.shardFor(key)
 		sh.mu.Lock()
-		if entry, ok := c.lookup(sh, key); ok {
+		if entry, ok, reload := c.lookup(sh, key); ok {
+			if reload {
+				// Reloaded in the background, in the same Loader call as
+				// the misses and other expired keys.
+				wait = c.claimReload(sh, key, wait, &newKeys, &newCalls)
+			}
 			sh.mu.Unlock()
 			if v, found := entry.Get(); found {
 				result[key] = v
@@ -390,34 +405,44 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 	return result, errors.Join(errs...)
 }
 
+// claimReload starts the background reload of an expired key served by
+// GetMany, unless one is running, adding it to the batch in keys and calls
+// that shares wait. It returns the wait the batch uses. It must be called
+// with sh.mu held.
+func (c *Cache[K, V]) claimReload(sh *shard[K, V], key K, wait *slotWait, keys *[]K, calls *[]*call[V]) *slotWait {
+	if cl, isNew, w := c.startLoad(nil, sh, key, wait); isNew {
+		*keys, *calls = append(*keys, key), append(*calls, cl)
+		return w
+	}
+	return wait
+}
+
 // lookup returns the usable value for key and records the use. An expired
-// entry is still usable inside the stale-while-revalidate window, and a
-// reload is started for it. lookup must be called with sh.mu held.
-func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (fp.Option[V], bool) {
+// entry is still usable inside the stale-while-revalidate window; reload
+// reports that the caller should then start a reload for it. lookup must be
+// called with sh.mu held.
+func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (entry fp.Option[V], ok, reload bool) {
 	i, ok := sh.store.lookup(key)
 	if !ok {
-		return fp.None[V](), false
+		return fp.None[V](), false, false
 	}
 	n := &sh.store.nodes[i]
-	entry := fp.OptionOf(n.value, !n.isMissing)
+	entry = fp.OptionOf(n.value, !n.isMissing)
 	if n.expires == 0 { // no TTL: skip reading the clock
 		sh.store.touch(i)
-		return entry, true
+		return entry, true, false
 	}
 	now := c.now()
 	switch {
 	case now < n.expires:
 		sh.store.touch(i)
-		return entry, true
+		return entry, true, false
 	case c.cfg.StaleWhileRevalidate > 0 && now < n.expires+int64(c.cfg.StaleWhileRevalidate):
 		sh.store.touch(i)
-		if cl, isNew, _ := c.startLoad(nil, sh, key, nil); isNew {
-			go c.load([]K{key}, []*call[V]{cl})
-		}
-		return entry, true
+		return entry, true, true
 	default:
 		sh.store.removeAt(i)
-		return fp.None[V](), false
+		return fp.None[V](), false, false
 	}
 }
 
