@@ -128,6 +128,11 @@ type call[V any] struct {
 	// wait is how the load waits for a slot under MaxConcurrentLoads, shared
 	// by the calls of one Loader call; nil without a limit.
 	wait *slotWait
+	// stale is set, under the shard's lock, when the key is written, deleted
+	// or purged during the load: the loaded value may predate that change,
+	// so it is passed to the waiters but not stored. A stale call is no
+	// longer in the in-flight map, so later misses start a fresh load.
+	stale bool
 }
 
 // slotWait lets callers end a load's wait for a slot. A caller inside a
@@ -182,6 +187,16 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	return c, nil
 }
 
+// invalidate marks the in-flight load of key, if any, as stale, so that its
+// result is not stored over a newer write or deletion. It must be called
+// with sh.mu held.
+func invalidate[K comparable, V any](sh *shard[K, V], key K) {
+	if cl := sh.inflight[key]; cl != nil {
+		cl.stale = true
+		delete(sh.inflight, key)
+	}
+}
+
 // isLoading reports whether ctx comes from a Loader of this cache.
 func (c *Cache[K, V]) isLoading(ctx context.Context) bool {
 	owner, _ := ctx.Value(loadingKey{}).(*Cache[K, V])
@@ -230,10 +245,14 @@ func (c *Cache[K, V]) Set(key K, value V) {
 // SetWithTTL stores value under key with ttl. Zero means the entry never
 // expires; jitter still applies to a positive ttl. A negative ttl means the
 // value has already expired: it is not stored, and the key is removed.
+//
+// A write, like a deletion, wins over a load of key that is running: that
+// load's result goes to the callers waiting for it but is not stored.
 func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	expires := c.expiry(ttl)
 	sh := c.shardFor(key)
 	sh.mu.Lock()
+	invalidate(sh, key)
 	if ttl < 0 {
 		sh.store.remove(key)
 	} else {
@@ -465,7 +484,9 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 		cl := calls[i]
 		sh := c.shardFor(key)
 		sh.mu.Lock()
-		delete(sh.inflight, key)
+		if sh.inflight[key] == cl {
+			delete(sh.inflight, key)
+		}
 		switch {
 		case p != nil:
 			cl.failure = p
@@ -474,6 +495,8 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 		default:
 			v, ok := values[key]
 			switch {
+			case cl.stale:
+				// The key changed during the load; keep the newer state.
 			case ok:
 				sh.store.put(key, v, c.expiry(c.cfg.TTL), false)
 			case c.cfg.CacheMissing:
@@ -537,19 +560,27 @@ func (c *Cache[K, V]) All() iter.Seq2[K, V] {
 	}
 }
 
-// Delete removes key and reports whether it was present.
+// Delete removes key and reports whether it was present. A load of key that
+// is running is not stored when it finishes, as its result may predate the
+// deletion; the callers waiting for it still receive it.
 func (c *Cache[K, V]) Delete(key K) bool {
 	sh := c.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	invalidate(sh, key)
 	return sh.store.remove(key)
 }
 
-// Purge removes every entry.
+// Purge removes every entry. Like [Cache.Delete], it keeps the loads that
+// are running from storing their results.
 func (c *Cache[K, V]) Purge() {
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.Lock()
+		for _, cl := range sh.inflight {
+			cl.stale = true
+		}
+		clear(sh.inflight)
 		sh.store.reset()
 		sh.mu.Unlock()
 	}

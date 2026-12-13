@@ -675,6 +675,64 @@ func TestUnrelatedContextStillWaitsForTheLimit(t *testing.T) {
 	})
 }
 
+func TestWritesInvalidateRunningLoads(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		write     func(c *Cache[string, int])
+		wantValue int
+		wantFound bool
+	}{
+		{"delete", func(c *Cache[string, int]) { c.Delete("k") }, 0, false},
+		{"set", func(c *Cache[string, int]) { c.Set("k", 2) }, 2, true},
+		{"negative ttl", func(c *Cache[string, int]) { c.SetWithTTL("k", 2, -time.Second) }, 0, false},
+		{"purge", func(c *Cache[string, int]) { c.Purge() }, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var source atomic.Int32
+				source.Store(1)
+				release := make(chan struct{})
+				var calls atomic.Int32
+				c := mustNew(t, Config[string, int]{Capacity: 10, Loader: func(_ context.Context, keys []string) (map[string]int, error) {
+					calls.Add(1)
+					v := int(source.Load()) // read before the write below
+					<-release
+					return map[string]int{keys[0]: v}, nil
+				}})
+				got := make(chan int, 1)
+				go func() {
+					v, _, _ := c.Get(t.Context(), "k")
+					got <- v
+				}()
+				synctest.Wait() // the Loader has read the old value
+				source.Store(2)
+				tc.write(c)
+				// A miss after the write starts a fresh load instead of
+				// joining the stale one.
+				if tc.wantFound {
+					if v, _, _ := c.Get(t.Context(), "k"); v != 2 {
+						t.Fatalf("Get after the write = %d, want 2", v)
+					}
+				}
+				close(release)
+				if v := <-got; v != 1 {
+					t.Fatalf("the waiting caller got %d, want the loaded 1", v)
+				}
+				synctest.Wait()
+				if v, ok := c.Peek("k"); v != tc.wantValue || ok != tc.wantFound {
+					t.Fatalf("Peek after the load = %d, %t; want %d, %t", v, ok, tc.wantValue, tc.wantFound)
+				}
+				if v, _, _ := c.Get(t.Context(), "k"); v != 2 {
+					t.Fatalf("Get = %d, want the source's 2", v)
+				}
+				if tc.wantFound && calls.Load() != 1 {
+					t.Fatalf("loader calls = %d, want 1", calls.Load())
+				}
+			})
+		})
+	}
+}
+
 func TestSetWithTTLEdges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := mustNew(t, Config[string, int]{Capacity: 10, TTL: time.Second})

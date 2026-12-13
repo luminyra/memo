@@ -13,6 +13,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Set`, `SetWithTTL`, `Delete` and `Purge` during a running load of the same key no longer let the load store its older result when it finishes. The callers waiting for the load still receive it, and a later miss starts a fresh load.
 - A huge TTL, such as `time.Duration(math.MaxInt64)`, no longer overflows into an entry that has already expired; it never expires.
 - The LFU use count saturates instead of wrapping around after 2³² hits, which made the hottest key the next to be evicted.
 
