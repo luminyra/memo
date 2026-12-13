@@ -3,6 +3,7 @@ package memo
 import (
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -148,5 +149,30 @@ func TestStoreFrequencySaturates(t *testing.T) {
 	s.put(4, 4, 0, false)
 	if _, ok := s.lookup(1); !ok {
 		t.Fatal("the hottest key was evicted")
+	}
+}
+
+func TestStorePreallocatesLittle(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	s := newStore[int, *int](LRU, 10_000_000)
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+		t.Fatalf("an empty store with a large capacity allocated %d bytes", n)
+	}
+	v := new(1)
+	for k := range 3 {
+		s.put(k, v, 0, false)
+	}
+	s.reset()
+	if s.len() != 0 || len(s.nodes) != 0 || cap(s.nodes) == 0 || s.head != nilIndex || s.tail != nilIndex {
+		t.Fatalf("reset left len %d, nodes %d (cap %d)", s.len(), len(s.nodes), cap(s.nodes))
+	}
+	if s.nodes[:cap(s.nodes)][0].value != nil {
+		t.Fatal("reset kept a reference to a value")
+	}
+	s.put(7, v, 0, false)
+	if i, ok := s.lookup(7); !ok || i != 0 {
+		t.Fatalf("lookup after reset = %d, %t", i, ok)
 	}
 }

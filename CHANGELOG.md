@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `New` and `Purge` no longer reserve index space for the whole `Capacity` up front, so a large `Capacity` set as a safety limit costs memory only as entries arrive; `Purge` keeps the memory already in use for reuse.
+
 ### Fixed
 
 - The LFU use count saturates instead of wrapping around after 2³² hits, which made the hottest key the next to be evicted.

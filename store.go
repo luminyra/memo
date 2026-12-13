@@ -39,11 +39,15 @@ type store[K comparable, V any] struct {
 	seq        uint64
 }
 
+// maxPrealloc bounds the index space reserved up front, so that a Capacity
+// set high as a safety limit costs memory only as entries arrive.
+const maxPrealloc = 1024
+
 func newStore[K comparable, V any](policy Policy, capacity int) store[K, V] {
 	return store[K, V]{
 		policy:   policy,
 		capacity: capacity,
-		index:    make(map[K]int32, capacity),
+		index:    make(map[K]int32, min(capacity, maxPrealloc)),
 		head:     nilIndex,
 		tail:     nilIndex,
 	}
@@ -134,8 +138,12 @@ func (s *store[K, V]) victim() int32 {
 	return s.head
 }
 
+// reset removes every entry, keeping the memory already allocated for reuse.
 func (s *store[K, V]) reset() {
-	*s = newStore[K, V](s.policy, s.capacity)
+	clear(s.index)
+	clear(s.nodes) // drop references so the GC can reclaim them
+	s.nodes, s.free, s.heap = s.nodes[:0], s.free[:0], s.heap[:0]
+	s.head, s.tail = nilIndex, nilIndex
 }
 
 func (s *store[K, V]) pushBack(i int32) {
