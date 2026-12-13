@@ -1,6 +1,7 @@
 package memo
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -129,5 +130,23 @@ func TestStoreReusesNodesAndDropsReferences(t *testing.T) {
 		if s.nodes[i].value != nil {
 			t.Fatal("a free node still references its value")
 		}
+	}
+}
+
+func TestStoreFrequencySaturates(t *testing.T) {
+	s := newStore[int, int](LFU, 3)
+	s.put(1, 1, 0, false)
+	s.put(2, 2, 0, false)
+	s.put(3, 3, 0, false)
+	i, _ := s.lookup(1)
+	s.nodes[i].freq = math.MaxUint32 - 1
+	s.touch(i)
+	s.touch(i) // would wrap around to 0
+	if s.nodes[i].freq != math.MaxUint32 {
+		t.Fatalf("freq = %d, want saturated", s.nodes[i].freq)
+	}
+	s.put(4, 4, 0, false)
+	if _, ok := s.lookup(1); !ok {
+		t.Fatal("the hottest key was evicted")
 	}
 }

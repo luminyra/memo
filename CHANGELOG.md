@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The LFU use count saturates instead of wrapping around after 2³² hits, which made the hottest key the next to be evicted.
+
 ## [0.1.1] - 2026-12-09
 
 ### Changed

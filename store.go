@@ -1,5 +1,7 @@
 package memo
 
+import "math"
+
 // nilIndex marks the end of a list.
 const nilIndex int32 = -1
 
@@ -15,7 +17,9 @@ type node[K comparable, V any] struct {
 	// LRU and FIFO: a doubly linked list ordered from next victim to newest.
 	prev, next int32
 
-	// LFU: the position in the heap, and the ordering keys.
+	// LFU: the position in the heap, and the ordering keys. freq saturates
+	// instead of wrapping around, which would turn the hottest entry into
+	// the next victim.
 	pos  int32
 	freq uint32
 	seq  uint64
@@ -94,7 +98,9 @@ func (s *store[K, V]) touch(i int32) {
 		}
 	case LFU:
 		s.seq++
-		s.nodes[i].freq++
+		if s.nodes[i].freq < math.MaxUint32 {
+			s.nodes[i].freq++
+		}
 		s.nodes[i].seq = s.seq
 		s.down(int(s.nodes[i].pos)) // the node only grew, so it can only sink
 	}
