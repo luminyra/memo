@@ -25,7 +25,8 @@
 // Loader calls running at once; a Loader that reads its own cache with the
 // context it received is not held back by that cap. Every load finishes its waiters however the
 // Loader ends: a panic reaches the waiting callers as a [conc.Panic].
-// A write or deletion during a load keeps its result from being stored.
+// Config.LoadTimeout bounds each Loader call, [Cache.Close] cancels them, and
+// a write or deletion during a load keeps its result from being stored.
 //
 // # Behavior
 //

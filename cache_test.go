@@ -42,6 +42,7 @@ func TestConfigValidation(t *testing.T) {
 		{name: "negative max loads", cfg: Config[int, int]{Capacity: 1, Loader: loader, MaxConcurrentLoads: -1}},
 		{name: "max loads without loader", cfg: Config[int, int]{Capacity: 1, MaxConcurrentLoads: 1}},
 		{name: "stale without ttl", cfg: Config[int, int]{Capacity: 1, Loader: loader, StaleWhileRevalidate: time.Second}},
+		{name: "negative load timeout", cfg: Config[int, int]{Capacity: 1, Loader: loader, LoadTimeout: -1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -786,6 +787,52 @@ func TestGetManyReloadsStaleKeysTogether(t *testing.T) {
 		}
 		if v, _ := c.Peek(50); v != 1 {
 			t.Fatalf("Peek after the reload = %d, want 1", v)
+		}
+	})
+}
+
+func TestLoadTimeoutAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		c := mustNew(t, Config[string, int]{
+			Capacity: 10, LoadTimeout: time.Second, MaxConcurrentLoads: 1,
+			Loader: func(ctx context.Context, keys []string) (map[string]int, error) {
+				calls.Add(1)
+				<-ctx.Done() // a stuck data source
+				return nil, context.Cause(ctx)
+			},
+		})
+		start := time.Now()
+		if _, _, err := c.Get(t.Context(), "a"); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+			t.Fatalf("Get = %v after %s, want the deadline after 1s", err, time.Since(start))
+		}
+
+		// Close cancels a running load and one waiting for its slot.
+		errs := make(chan error, 2)
+		for _, key := range []string{"b", "c"} {
+			go func() {
+				_, _, err := c.Get(t.Context(), key)
+				errs <- err
+			}()
+		}
+		synctest.Wait()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := <-errs; !errors.Is(err, ErrClosed) {
+				t.Fatalf("Get during Close = %v, want ErrClosed", err)
+			}
+		}
+		if _, _, err := c.Get(t.Context(), "d"); err != ErrClosed {
+			t.Fatalf("Get after Close = %v, want ErrClosed", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("loader calls = %d, want 2: no load runs after Close", calls.Load())
+		}
+		c.Set("e", 5)
+		if v, ok := c.Peek("e"); !ok || v != 5 || c.Close() != nil {
+			t.Fatal("a closed cache must still store entries and close again")
 		}
 	})
 }

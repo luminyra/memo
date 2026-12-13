@@ -200,7 +200,7 @@ synctest.Test(t, func(t *testing.T) {
 ## How it works
 
 - A `Cache` is safe for concurrent use. Concurrent misses for the same key wait for **one** loader call, and a caller that gives up (its context ends) does not cancel the load for the others.
-- The loader runs with a background context, detached from any single request. A miss whose context has already ended returns `context.Cause(ctx)` without starting a load; cached values are still returned.
+- The loader runs with a background context, detached from any single request. It ends after `LoadTimeout`, if set, or when `Close` is called; after `Close`, misses fail with `ErrClosed` without calling the loader. A miss whose context has already ended returns `context.Cause(ctx)` without starting a load; cached values are still returned.
 - `Set`, `SetWithTTL`, `Delete` and `Purge` win over a load that is running for the same key: its result still goes to the callers waiting for it, but is not stored over the newer write or deletion, and a later miss starts a fresh load. A negative TTL in `SetWithTTL` means the value has already expired, so the key is removed.
 - Every load finishes its waiters however the loader ends. A loader error is returned to each of them; a loader that calls `runtime.Goexit` fails the load with `conc.ErrGoexit`; a loader panic re-panics in the waiting callers as a `conc.Panic` with the original stack, or in the loading goroutine if nobody is waiting.
 - `MaxConcurrentLoads` caps the number of loader calls running at once. Loads beyond the cap queue in arrival order, and their callers can still give up through their contexts. A loader may read other keys from its own cache if it passes on the context it received: those nested loads skip the cap instead of waiting for the slot the loader holds.
@@ -232,6 +232,7 @@ Entries live in one slice and link to each other by index, so writes and evictio
 | Read through the loader | `Get`, `GetMany` |
 | Read without loading | `Peek`, `Has`, `All`, `Len` |
 | Write and remove | `Set`, `SetWithTTL`, `Delete`, `Purge` |
+| Stop loading | `Close` |
 
 The [Go package reference](https://pkg.go.dev/github.com/luminyra/memo) documents the API. The [runnable examples](example_test.go) cover batched and coalesced loads, eviction policies, and concurrent inventory writes to a sharded cache. Run them with `make examples`.
 

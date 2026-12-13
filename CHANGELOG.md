@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Config.LoadTimeout` bounds each Loader call, so a stuck data source cannot hold a key's load, or a `MaxConcurrentLoads` slot, forever.
+- `Cache.Close` cancels running Loader calls with the cause `ErrClosed` and makes later loads fail with `ErrClosed` without calling the Loader. Stored entries stay readable and writable.
+
 ### Changed
 
 - **Behavior change:** `SetWithTTL` with a negative TTL treats the value as already expired: it stores nothing and removes the key. Before, a negative TTL stored the value forever, so `SetWithTTL(k, v, time.Until(expiry))` with a past expiry never expired.
