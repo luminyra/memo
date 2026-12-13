@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"iter"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -227,12 +228,17 @@ func (c *Cache[K, V]) Set(key K, value V) {
 }
 
 // SetWithTTL stores value under key with ttl. Zero means the entry never
-// expires; jitter still applies to a positive ttl.
+// expires; jitter still applies to a positive ttl. A negative ttl means the
+// value has already expired: it is not stored, and the key is removed.
 func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	expires := c.expiry(ttl)
 	sh := c.shardFor(key)
 	sh.mu.Lock()
-	sh.store.put(key, value, expires, false)
+	if ttl < 0 {
+		sh.store.remove(key)
+	} else {
+		sh.store.put(key, value, expires, false)
+	}
 	sh.mu.Unlock()
 }
 
@@ -575,5 +581,9 @@ func (c *Cache[K, V]) expiry(ttl time.Duration) int64 {
 	if c.cfg.Jitter > 0 {
 		ttl -= time.Duration(float64(ttl) * c.cfg.Jitter * rand.Float64())
 	}
-	return c.now() + int64(ttl)
+	now := c.now()
+	if int64(ttl) > math.MaxInt64-now {
+		return 0 // past the end of time: never expires
+	}
+	return now + int64(ttl)
 }

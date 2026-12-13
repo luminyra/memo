@@ -8,10 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Behavior change:** `SetWithTTL` with a negative TTL treats the value as already expired: it stores nothing and removes the key. Before, a negative TTL stored the value forever, so `SetWithTTL(k, v, time.Until(expiry))` with a past expiry never expired.
 - `New` and `Purge` no longer reserve index space for the whole `Capacity` up front, so a large `Capacity` set as a safety limit costs memory only as entries arrive; `Purge` keeps the memory already in use for reuse.
 
 ### Fixed
 
+- A huge TTL, such as `time.Duration(math.MaxInt64)`, no longer overflows into an entry that has already expired; it never expires.
 - The LFU use count saturates instead of wrapping around after 2³² hits, which made the hottest key the next to be evicted.
 
 ## [0.1.1] - 2026-12-09

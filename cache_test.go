@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -670,6 +671,23 @@ func TestUnrelatedContextStillWaitsForTheLimit(t *testing.T) {
 		wg.Wait()
 		if peak != 1 {
 			t.Errorf("%d loads ran at once, want 1", peak)
+		}
+	})
+}
+
+func TestSetWithTTLEdges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := mustNew(t, Config[string, int]{Capacity: 10, TTL: time.Second})
+		c.Set("old", 1)
+		c.SetWithTTL("old", 2, -time.Minute)
+		c.SetWithTTL("expired", 3, -time.Nanosecond)
+		if c.Has("old") || c.Has("expired") || c.Len() != 0 {
+			t.Fatalf("a negative ttl stored a value: len %d", c.Len())
+		}
+		c.SetWithTTL("long", 4, time.Duration(math.MaxInt64))
+		time.Sleep(time.Hour)
+		if v, ok := c.Peek("long"); !ok || v != 4 {
+			t.Fatalf("Peek(long) = %d, %t; a huge ttl must not overflow into the past", v, ok)
 		}
 	})
 }
