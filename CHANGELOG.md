@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+Released as `v0.3.0`.
+
 ### Added
 
 - `Config.MaxCost` and `Config.Weigher` bound a cache by the total cost of its entries, such as their size in bytes, with any eviction policy and with `Shards`, which split `MaxCost` like `Capacity`. A write evicts entries in policy order until the new entry fits; an entry costing more than the bound, or its shard's part of it, is not cached. Reads never call the `Weigher`, so a hit stays at 0 allocations.
