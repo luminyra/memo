@@ -40,6 +40,9 @@ type store[K comparable, V any] struct {
 	head, tail int32   // LRU and FIFO list
 	heap       []int32 // LFU min-heap ordered by (freq, seq)
 	seq        uint64
+
+	// Counters for Cache.Stats, protected by the shard's lock like the rest.
+	hits, misses, evictions, expirations uint64
 }
 
 // maxPrealloc bounds the index space reserved up front, so that a Capacity
@@ -86,11 +89,13 @@ func (s *store[K, V]) put(key K, value V, expires int64, isMissing bool, cost in
 		s.touch(i)
 		for s.cost > s.maxCost { // only when the entry grew
 			s.removeAt(s.victimExcept(i))
+			s.evictions++
 		}
 		return true
 	}
 	for len(s.index) >= s.capacity || s.cost > s.maxCost-cost {
 		s.removeAt(s.victim())
+		s.evictions++
 	}
 	var i int32
 	if last := len(s.free) - 1; last >= 0 {
@@ -180,7 +185,8 @@ func (s *store[K, V]) victimExcept(i int32) int32 {
 	return s.nodes[i].next
 }
 
-// reset removes every entry, keeping the memory already allocated for reuse.
+// reset removes every entry, keeping the memory already allocated for reuse,
+// and the counters, which count history rather than entries.
 func (s *store[K, V]) reset() {
 	clear(s.index)
 	clear(s.nodes) // drop references so the GC can reclaim them

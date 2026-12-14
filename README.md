@@ -199,6 +199,17 @@ orders.Set(42, "shipped")
 status, found, _ := orders.Get(ctx, 42)
 ```
 
+### Measure hit ratio and loads
+
+`Cache.Stats` returns counters that only grow: hits, misses, Loader calls by outcome with their total time, evictions and expirations. Read them from a metrics callback, or record them with [`otelmemo`](https://github.com/luminyra/obs/tree/main/otelmemo) for OpenTelemetry:
+
+```go
+st := users.Stats()
+ratio := float64(st.Hits) / float64(st.Hits+st.Misses)
+```
+
+Only `Get` and `GetMany` count hits and misses; `Peek`, `Has` and `All` do not. A key cached as missing counts as a hit, since no load was needed. Counting adds no allocation and no lock: the counters sit under the shard lock a lookup already holds.
+
 ### Test code that depends on time
 
 memo reads the clock through the `time` package, so the standard `testing/synctest` package can move time forward in tests without sleeping:
@@ -254,6 +265,7 @@ Entries live in one slice and link to each other by index, so writes and evictio
 | Bound by size | `Config.MaxCost`, `Config.Weigher` |
 | Write and remove | `Set`, `SetWithTTL`, `Delete`, `Purge` |
 | Stop loading | `Close` |
+| Measure | `Stats` |
 
 The [Go package reference](https://pkg.go.dev/github.com/luminyra/memo) documents the API. The [runnable examples](example_test.go) cover batched and coalesced loads, eviction policies, a size-bounded cache, and concurrent inventory writes to a sharded cache. Run them with `make examples`.
 

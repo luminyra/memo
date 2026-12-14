@@ -41,7 +41,8 @@
 // the fresh entries. Expired entries are removed lazily on access or when
 // evicted, so [Cache.Len] may count entries that have expired but have not
 // been removed yet. Time-dependent behavior uses the [time] package directly,
-// so tests can control it with [testing/synctest].
+// so tests can control it with [testing/synctest]. [Cache.Stats] counts
+// hits, misses, loads, evictions and expirations for metrics.
 //
 // The package is inspired by samber/hot and the HTTP stale-while-revalidate
 // cache directive.

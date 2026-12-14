@@ -180,3 +180,25 @@ func ExampleConfig_maxCost() {
 	fmt.Println(pages.Has("/a"), pages.Has("/c"), pages.Has("/huge"), pages.Cost())
 	// Output: false true false 804
 }
+
+// Stats counts hits and misses for a hit ratio.
+func ExampleCache_Stats() {
+	prices, _ := memo.New(memo.Config[string, int]{
+		Capacity: 100,
+		Loader: func(_ context.Context, skus []string) (map[string]int, error) {
+			m := make(map[string]int, len(skus))
+			for _, sku := range skus {
+				m[sku] = 1999
+			}
+			return m, nil
+		},
+	})
+	ctx := context.Background()
+	for _, sku := range []string{"tea", "tea", "tea", "cup"} {
+		prices.Get(ctx, sku)
+	}
+	st := prices.Stats()
+	fmt.Printf("hits %d, misses %d, loads %d, ratio %.2f\n",
+		st.Hits, st.Misses, st.LoadSuccesses, float64(st.Hits)/float64(st.Hits+st.Misses))
+	// Output: hits 2, misses 2, loads 2, ratio 0.50
+}

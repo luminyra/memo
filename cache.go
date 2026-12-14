@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/coll"
@@ -208,6 +209,10 @@ type Cache[K comparable, V any] struct {
 	// Loader makes to this cache, see slotWait, and ends on Close.
 	loading context.Context
 	close   context.CancelCauseFunc
+
+	// Loader outcomes for Stats; loads span shards, so they are atomic.
+	loadSuccesses, loadFailures atomic.Uint64
+	loadNanos                   atomic.Int64
 }
 
 type shard[K comparable, V any] struct {
@@ -485,24 +490,30 @@ func (c *Cache[K, V]) claimReload(sh *shard[K, V], key K, wait *slotWait, keys *
 func (c *Cache[K, V]) lookup(sh *shard[K, V], key K) (entry fp.Option[V], ok, reload bool) {
 	i, ok := sh.store.lookup(key)
 	if !ok {
+		sh.store.misses++
 		return fp.None[V](), false, false
 	}
 	n := &sh.store.nodes[i]
 	entry = fp.OptionOf(n.value, !n.isMissing)
 	if n.expires == 0 { // no TTL: skip reading the clock
 		sh.store.touch(i)
+		sh.store.hits++
 		return entry, true, false
 	}
 	now := c.now()
 	switch {
 	case now < n.expires:
 		sh.store.touch(i)
+		sh.store.hits++
 		return entry, true, false
 	case c.cfg.StaleWhileRevalidate > 0 && now < n.expires+int64(c.cfg.StaleWhileRevalidate):
 		sh.store.touch(i)
+		sh.store.hits++
 		return entry, true, true
 	default:
 		sh.store.removeAt(i)
+		sh.store.expirations++
+		sh.store.misses++
 		return fp.None[V](), false, false
 	}
 }
@@ -558,11 +569,18 @@ func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
 		defer cancel()
 	}
 	var values map[K]V
+	start := time.Now()
 	conc.Run(func() error {
 		var err error
 		values, err = c.cfg.Loader(ctx, keys)
 		return err
 	}, func(err error, p *conc.Panic) {
+		c.loadNanos.Add(int64(time.Since(start)))
+		if err != nil || p != nil {
+			c.loadFailures.Add(1)
+		} else {
+			c.loadSuccesses.Add(1)
+		}
 		c.finishLoad(keys, calls, values, err, p)
 	})
 }
@@ -716,6 +734,48 @@ func (c *Cache[K, V]) Cost() int64 {
 		sh.mu.Unlock()
 	}
 	return total
+}
+
+// Stats counts what a cache has done since it was created, for metrics such
+// as a hit ratio. Every field only grows.
+type Stats struct {
+	// Hits counts keys that Get and GetMany found stored, including keys
+	// cached as missing and expired values served while they are
+	// revalidated.
+	Hits uint64
+	// Misses counts keys that Get and GetMany did not find, or found
+	// expired, whether or not a Loader then loaded them.
+	Misses uint64
+	// LoadSuccesses and LoadFailures count Loader calls by outcome; one
+	// call may load several keys. A panic counts as a failure.
+	LoadSuccesses, LoadFailures uint64
+	// LoadTime is the time spent in Loader calls in total.
+	LoadTime time.Duration
+	// Evictions counts entries removed to respect Capacity or MaxCost.
+	Evictions uint64
+	// Expirations counts expired entries that a lookup removed.
+	Expirations uint64
+}
+
+// Stats returns the cache's counters. Peek, Has, All, Set, Delete and Purge
+// do not change them, and Purge does not reset them. Counting adds no
+// allocation and no lock beyond those a lookup already takes.
+func (c *Cache[K, V]) Stats() Stats {
+	st := Stats{
+		LoadSuccesses: c.loadSuccesses.Load(),
+		LoadFailures:  c.loadFailures.Load(),
+		LoadTime:      time.Duration(c.loadNanos.Load()),
+	}
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		st.Hits += sh.store.hits
+		st.Misses += sh.store.misses
+		st.Evictions += sh.store.evictions
+		st.Expirations += sh.store.expirations
+		sh.mu.Unlock()
+	}
+	return st
 }
 
 // weigh returns the cost of an entry, or 0 without a Weigher.
