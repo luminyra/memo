@@ -77,13 +77,13 @@ func TestStoreMatchesModel(t *testing.T) {
 	for _, policy := range []Policy{LRU, LFU, FIFO} {
 		t.Run(policy.String(), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(1, uint64(policy)))
-			s := newStore[int, int](policy, 8)
+			s := newStore[int, int](policy, 8, 0)
 			m := &model{policy: policy, capacity: 8, freq: map[int]int{}, lastUse: map[int]uint64{}}
 			for step := range 20_000 {
 				k := rng.IntN(20)
 				switch op := rng.IntN(10); {
 				case op < 5:
-					s.put(k, k*10, 0, false)
+					s.put(k, k*10, 0, false, 0)
 					m.put(k)
 				case op < 8:
 					if i, ok := s.lookup(k); ok {
@@ -118,11 +118,11 @@ func TestStoreMatchesModel(t *testing.T) {
 }
 
 func TestStoreReusesNodesAndDropsReferences(t *testing.T) {
-	s := newStore[int, *int](LRU, 2)
+	s := newStore[int, *int](LRU, 2, 0)
 	v := new(42)
-	s.put(1, v, 0, false)
-	s.put(2, v, 0, false)
-	s.put(3, v, 0, false) // evicts 1
+	s.put(1, v, 0, false, 0)
+	s.put(2, v, 0, false, 0)
+	s.put(3, v, 0, false, 0) // evicts 1
 	if len(s.nodes) != 2 {
 		t.Fatalf("nodes = %d, want 2: an evicted node must be reused", len(s.nodes))
 	}
@@ -135,10 +135,10 @@ func TestStoreReusesNodesAndDropsReferences(t *testing.T) {
 }
 
 func TestStoreFrequencySaturates(t *testing.T) {
-	s := newStore[int, int](LFU, 3)
-	s.put(1, 1, 0, false)
-	s.put(2, 2, 0, false)
-	s.put(3, 3, 0, false)
+	s := newStore[int, int](LFU, 3, 0)
+	s.put(1, 1, 0, false, 0)
+	s.put(2, 2, 0, false, 0)
+	s.put(3, 3, 0, false, 0)
 	i, _ := s.lookup(1)
 	s.nodes[i].freq = math.MaxUint32 - 1
 	s.touch(i)
@@ -146,7 +146,7 @@ func TestStoreFrequencySaturates(t *testing.T) {
 	if s.nodes[i].freq != math.MaxUint32 {
 		t.Fatalf("freq = %d, want saturated", s.nodes[i].freq)
 	}
-	s.put(4, 4, 0, false)
+	s.put(4, 4, 0, false, 0)
 	if _, ok := s.lookup(1); !ok {
 		t.Fatal("the hottest key was evicted")
 	}
@@ -155,14 +155,14 @@ func TestStoreFrequencySaturates(t *testing.T) {
 func TestStorePreallocatesLittle(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	s := newStore[int, *int](LRU, 10_000_000)
+	s := newStore[int, *int](LRU, 10_000_000, 0)
 	runtime.ReadMemStats(&after)
 	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
 		t.Fatalf("an empty store with a large capacity allocated %d bytes", n)
 	}
 	v := new(1)
 	for k := range 3 {
-		s.put(k, v, 0, false)
+		s.put(k, v, 0, false, 0)
 	}
 	s.reset()
 	if s.len() != 0 || len(s.nodes) != 0 || cap(s.nodes) == 0 || s.head != nilIndex || s.tail != nilIndex {
@@ -171,7 +171,7 @@ func TestStorePreallocatesLittle(t *testing.T) {
 	if s.nodes[:cap(s.nodes)][0].value != nil {
 		t.Fatal("reset kept a reference to a value")
 	}
-	s.put(7, v, 0, false)
+	s.put(7, v, 0, false, 0)
 	if i, ok := s.lookup(7); !ok || i != 0 {
 		t.Fatalf("lookup after reset = %d, %t", i, ok)
 	}

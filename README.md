@@ -14,8 +14,8 @@ You give it a function that loads values, and memo takes care of the rest: it re
 - **Read-through loading.** `Get` calls your loader on a miss; `GetMany` loads all missing keys with one call, so a page of 50 customers costs one query.
 - **No thundering herd.** Concurrent misses for the same key share a single load.
 - **Freshness controls.** TTL with jitter, caching of "not found" answers, and stale-while-revalidate.
-- **LRU, LFU or FIFO eviction**, chosen with one config field.
-- **Plain configuration.** A validated `Config` struct; only `Capacity` is required.
+- **LRU, LFU or FIFO eviction**, chosen with one config field, by entry count, by total cost such as bytes, or both.
+- **Plain configuration.** A validated `Config` struct; only `Capacity`, or `MaxCost` with a `Weigher`, is required.
 - **Fast.** A cache hit takes 16 ns, writes do not allocate, and `Shards` spreads concurrent load over several locks.
 
 <p align="center">
@@ -114,7 +114,7 @@ Three things to notice:
 
 1. **The loader takes a slice of keys** and returns a map. A key missing from the map means "this customer does not exist", and `Get` then reports `found == false`.
 2. **`Get` returns `(value, found, err)`.** `err` is the loader's error, or the context's error if you stop waiting.
-3. **Only `Capacity` is required.** Every other `Config` field is optional, and its zero value turns the feature off. `New` checks the whole configuration and returns an error if something does not make sense.
+3. **Only `Capacity` is required**, or `MaxCost` with a `Weigher` for a cache bounded by size. Every other `Config` field is optional, and its zero value turns the feature off. `New` checks the whole configuration and returns an error if something does not make sense.
 
 <p align="center">
   <a href="https://images.luminyra.dev/luminyra/github/memo/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/memo/demo.webp" alt="Ten goroutines read the same uncached key. One loader call provides the result, which later reads can retrieve from memory." width="760"></a>
@@ -173,6 +173,22 @@ Keys are spread over the shards by hash. Each shard holds `Capacity/Shards` entr
 | `memo.LFU` | the entry read least often | a stable set of popular keys |
 | `memo.FIFO` | the oldest entry | data that simply ages out |
 
+### Bound the cache by bytes
+
+Entries of very different sizes, such as HTTP response bodies, are better bounded by their total size than by their number. Give a `Weigher` that returns an entry's cost and a `MaxCost` for the total:
+
+```go
+responses, _ := memo.New(memo.Config[string, []byte]{
+	MaxCost: 64 << 20, // 64 MiB of bodies
+	Weigher: func(key string, body []byte) int64 { return int64(len(key) + len(body)) },
+	TTL:     time.Minute,
+})
+```
+
+When a write would exceed `MaxCost`, memo evicts entries in `Policy` order until the new one fits, so one large entry may push out several small ones. `Capacity` is optional then; set it as well to also cap the number of entries. `Cost` returns the current total.
+
+An entry that costs more than `MaxCost` on its own is never cached: `Set` stores nothing and removes the key's old entry, and a load returns the value to its callers without storing it, so the next `Get` loads it again. With `Shards`, each shard gets `MaxCost/Shards`, rounded up, and that is the limit an entry must fit: keep the largest entry well below it.
+
 ### Use it without a loader
 
 memo also works as a plain key-value cache. Without a `Loader`, `Get` reports `found == false` on a miss and you fill the cache yourself:
@@ -205,7 +221,8 @@ synctest.Test(t, func(t *testing.T) {
 - Every load finishes its waiters however the loader ends. A loader error is returned to each of them; a loader that calls `runtime.Goexit` fails the load with `conc.ErrGoexit`; a loader panic re-panics in the waiting callers as a `conc.Panic` with the original stack, or in the loading goroutine if nobody is waiting.
 - `MaxConcurrentLoads` caps the number of loader calls running at once. Loads beyond the cap queue in arrival order, and their callers can still give up through their contexts. A loader may read other keys from its own cache if it passes on the context it received: those nested loads skip the cap instead of waiting for the slot the loader holds.
 - A background reload under `StaleWhileRevalidate` has no caller waiting for it, so a loader panic there ends the program, like any unrecovered panic, unless `OnLoadError` is set; `OnLoadError` also reports every failed load. `GetMany` reloads the expired keys it serves with one loader call, together with its misses.
-- Expired entries are removed lazily, when they are read or evicted, so `Len` may briefly include them.
+- Expired entries are removed lazily, when they are read or evicted, so `Len` and `Cost` may briefly include them.
+- With a `Weigher`, every write and stored load is weighed while the shard's lock is held, so the `Weigher` must be fast and must not use the cache. Overwriting a key replaces its cost; if the entry grew past the budget, other entries are evicted, never the entry just written. A key cached as missing is weighed with the zero value, and a negative cost counts as zero. Reads never call the `Weigher`, so a hit costs the same with or without one.
 - `Peek`, `Has` and `All` read the cache without loading and without changing the eviction order.
 - One mutex protects each shard, one shard by default. Under heavy concurrent use, set `Shards`; see [Performance](#performance).
 
@@ -219,6 +236,9 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `GetMany`, 64 keys, all hits | 1.7 µs (26 ns per key) | 4 |
 | `Set` into a full cache, LRU or FIFO eviction | 43 ns | 0 |
 | `Set` into a full cache, LFU eviction | 109 ns | 0 |
+| `Get`, cache hit, `MaxCost` with a `Weigher` | 16 ns | 0 |
+| `Set` into a full 1 MiB `MaxCost` cache, LRU or FIFO eviction | 44 ns | 0 |
+| `Set` into a full 1 MiB `MaxCost` cache, LFU eviction | 110 ns | 0 |
 | `Get` from 5 goroutines at once, one shard | 97 ns per call | 0 |
 | `Get` from 5 goroutines at once, `Shards: 16` | 68 ns per call | 0 |
 
@@ -230,11 +250,12 @@ Entries live in one slice and link to each other by index, so writes and evictio
 | --- | --- |
 | Create | `New(Config)` |
 | Read through the loader | `Get`, `GetMany` |
-| Read without loading | `Peek`, `Has`, `All`, `Len` |
+| Read without loading | `Peek`, `Has`, `All`, `Len`, `Cost` |
+| Bound by size | `Config.MaxCost`, `Config.Weigher` |
 | Write and remove | `Set`, `SetWithTTL`, `Delete`, `Purge` |
 | Stop loading | `Close` |
 
-The [Go package reference](https://pkg.go.dev/github.com/luminyra/memo) documents the API. The [runnable examples](example_test.go) cover batched and coalesced loads, eviction policies, and concurrent inventory writes to a sharded cache. Run them with `make examples`.
+The [Go package reference](https://pkg.go.dev/github.com/luminyra/memo) documents the API. The [runnable examples](example_test.go) cover batched and coalesced loads, eviction policies, a size-bounded cache, and concurrent inventory writes to a sharded cache. Run them with `make examples`.
 
 ## Versioning
 

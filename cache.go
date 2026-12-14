@@ -22,11 +22,29 @@ import (
 // its context ends only after Config.LoadTimeout or when the cache is closed.
 type Loader[K comparable, V any] func(ctx context.Context, keys []K) (map[K]V, error)
 
-// Config configures a Cache. Only Capacity is required; the zero value of
-// every other field disables the feature it controls.
+// Config configures a Cache. Only Capacity, or MaxCost with a Weigher, is
+// required; the zero value of every other field disables the feature it
+// controls.
 type Config[K comparable, V any] struct {
-	// Capacity is the maximum number of entries. It must be positive.
+	// Capacity is the maximum number of entries. It must be positive, except
+	// with a MaxCost, where zero means no limit on the number of entries.
 	Capacity int
+
+	// MaxCost bounds the total cost of the entries, as Weigher reports it,
+	// such as their size in bytes. When a write would exceed it, entries are
+	// evicted in Policy order until the new entry fits. An entry costing more
+	// than MaxCost, or than its shard's part of it with Shards, is not
+	// cached: the write removes any entry for its key, and a load still
+	// returns the value to its callers. Zero means no cost bound. It requires
+	// a Weigher.
+	MaxCost int64
+
+	// Weigher returns the cost of an entry, called on every write and
+	// stored load. A key cached as missing is weighed with the zero V. A
+	// negative cost counts as zero. Weigher runs while the cache holds the
+	// lock of the key's shard, so it must be fast and must not use the
+	// cache. Without MaxCost, the costs are only summed for Cache.Cost.
+	Weigher func(key K, value V) int64
 
 	// Policy selects the entry to evict when the cache is full. The zero
 	// value is LRU.
@@ -101,8 +119,14 @@ func (cfg Config[K, V]) validate() error {
 	if !cfg.Policy.isValid() {
 		errs = append(errs, fmt.Errorf("unknown policy %d", int(cfg.Policy)))
 	}
-	if cfg.Capacity <= 0 {
+	if cfg.Capacity < 0 || cfg.Capacity == 0 && cfg.MaxCost <= 0 {
 		errs = append(errs, fmt.Errorf("capacity must be positive, got %d", cfg.Capacity))
+	}
+	if cfg.MaxCost < 0 {
+		errs = append(errs, fmt.Errorf("max cost must not be negative, got %d", cfg.MaxCost))
+	}
+	if cfg.MaxCost > 0 && cfg.Weigher == nil {
+		errs = append(errs, errors.New("max cost requires a weigher"))
 	}
 	if cfg.TTL < 0 {
 		errs = append(errs, fmt.Errorf("ttl must not be negative, got %s", cfg.TTL))
@@ -200,9 +224,13 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	}
 	n := max(cfg.Shards, 1)
 	perShard := (cfg.Capacity + n - 1) / n
+	if cfg.Capacity == 0 {
+		perShard = math.MaxInt // bounded by MaxCost alone
+	}
+	costPerShard := cfg.MaxCost/int64(n) + min(cfg.MaxCost%int64(n), 1) // rounded up
 	c := &Cache[K, V]{cfg: cfg, epoch: time.Now(), seed: maphash.MakeSeed(), shards: make([]shard[K, V], n)}
 	for i := range c.shards {
-		c.shards[i].store = newStore[K, V](cfg.Policy, perShard)
+		c.shards[i].store = newStore[K, V](cfg.Policy, perShard, costPerShard)
 		c.shards[i].inflight = make(map[K]*call[V])
 	}
 	if cfg.MaxConcurrentLoads > 0 {
@@ -292,7 +320,7 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	if ttl < 0 {
 		sh.store.remove(key)
 	} else {
-		sh.store.put(key, value, expires, false)
+		sh.store.put(key, value, expires, false, c.weigh(key, value))
 	}
 	sh.mu.Unlock()
 }
@@ -566,10 +594,10 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 			case cl.stale:
 				// The key changed during the load; keep the newer state.
 			case ok:
-				sh.store.put(key, v, c.expiry(c.cfg.TTL), false)
+				sh.store.put(key, v, c.expiry(c.cfg.TTL), false, c.weigh(key, v))
 			case c.cfg.CacheMissing:
 				var zero V
-				sh.store.put(key, zero, c.expiry(c.cfg.TTL), true)
+				sh.store.put(key, zero, c.expiry(c.cfg.TTL), true, c.weigh(key, zero))
 			default:
 				sh.store.remove(key)
 			}
@@ -674,6 +702,28 @@ func (c *Cache[K, V]) Len() int {
 		sh.mu.Unlock()
 	}
 	return n
+}
+
+// Cost returns the total cost of the stored entries as Config.Weigher reports
+// it, including expired entries not yet removed and keys cached as missing.
+// It is zero without a Weigher.
+func (c *Cache[K, V]) Cost() int64 {
+	var total int64
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		total += sh.store.cost
+		sh.mu.Unlock()
+	}
+	return total
+}
+
+// weigh returns the cost of an entry, or 0 without a Weigher.
+func (c *Cache[K, V]) weigh(key K, value V) int64 {
+	if c.cfg.Weigher == nil {
+		return 0
+	}
+	return max(c.cfg.Weigher(key, value), 0)
 }
 
 func (c *Cache[K, V]) isExpired(n *node[K, V]) bool {

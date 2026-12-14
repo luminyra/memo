@@ -5,7 +5,7 @@
 // # Configuration
 //
 // A [Cache] is configured with a plain [Config] struct, where only Capacity
-// is required, and created with [New]:
+// is required, or MaxCost with a Weigher, and created with [New]:
 //
 //	users, err := memo.New(memo.Config[int, User]{
 //		Capacity: 10_000,
@@ -29,6 +29,11 @@
 // a write or deletion during a load keeps its result from being stored.
 //
 // # Behavior
+//
+// A Cache is bounded by its number of entries, Config.Capacity, by their
+// total cost, Config.MaxCost as reported by Config.Weigher, such as bytes,
+// or both; every eviction policy applies to either bound. An entry costing
+// more than the bound is not cached.
 //
 // A Cache is safe for concurrent use. Config.Shards splits it into
 // independently locked parts for heavily concurrent workloads, and writes

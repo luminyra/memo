@@ -12,6 +12,7 @@ type node[K comparable, V any] struct {
 	key       K
 	value     V
 	expires   int64 // nanoseconds since the cache's epoch; 0 means never
+	cost      int64 // the entry's weight; always 0 without a Weigher
 	isMissing bool
 
 	// LRU and FIFO: a doubly linked list ordered from next victim to newest.
@@ -30,6 +31,8 @@ type node[K comparable, V any] struct {
 type store[K comparable, V any] struct {
 	policy   Policy
 	capacity int
+	maxCost  int64 // math.MaxInt64 without a cost bound
+	cost     int64 // sum of the nodes' costs
 	index    map[K]int32
 	nodes    []node[K, V]
 	free     []int32
@@ -43,10 +46,15 @@ type store[K comparable, V any] struct {
 // set high as a safety limit costs memory only as entries arrive.
 const maxPrealloc = 1024
 
-func newStore[K comparable, V any](policy Policy, capacity int) store[K, V] {
+// newStore returns an empty store. A maxCost of zero means no cost bound.
+func newStore[K comparable, V any](policy Policy, capacity int, maxCost int64) store[K, V] {
+	if maxCost <= 0 {
+		maxCost = math.MaxInt64
+	}
 	return store[K, V]{
 		policy:   policy,
 		capacity: capacity,
+		maxCost:  maxCost,
 		index:    make(map[K]int32, min(capacity, maxPrealloc)),
 		head:     nilIndex,
 		tail:     nilIndex,
@@ -61,16 +69,27 @@ func (s *store[K, V]) lookup(key K) (int32, bool) {
 	return i, ok
 }
 
-// put stores an entry for key, evicting entries first when the store is full.
-// Overwriting a key counts as a use for LRU and LFU.
-func (s *store[K, V]) put(key K, value V, expires int64, isMissing bool) {
+// put stores an entry for key with the given cost, evicting other entries
+// when the store is full or over its cost bound. Overwriting a key counts as
+// a use for LRU and LFU. An entry costing more than the whole bound is not
+// stored, and any entry for key is removed; put reports whether it stored the
+// entry.
+func (s *store[K, V]) put(key K, value V, expires int64, isMissing bool, cost int64) bool {
+	if cost > s.maxCost {
+		s.remove(key)
+		return false
+	}
 	if i, ok := s.index[key]; ok {
 		n := &s.nodes[i]
-		n.value, n.expires, n.isMissing = value, expires, isMissing
+		s.cost += cost - n.cost
+		n.value, n.expires, n.isMissing, n.cost = value, expires, isMissing, cost
 		s.touch(i)
-		return
+		for s.cost > s.maxCost { // only when the entry grew
+			s.removeAt(s.victimExcept(i))
+		}
+		return true
 	}
-	for len(s.index) >= s.capacity {
+	for len(s.index) >= s.capacity || s.cost > s.maxCost-cost {
 		s.removeAt(s.victim())
 	}
 	var i int32
@@ -81,7 +100,8 @@ func (s *store[K, V]) put(key K, value V, expires int64, isMissing bool) {
 		s.nodes = append(s.nodes, node[K, V]{})
 		i = int32(len(s.nodes) - 1)
 	}
-	s.nodes[i] = node[K, V]{key: key, value: value, expires: expires, isMissing: isMissing}
+	s.nodes[i] = node[K, V]{key: key, value: value, expires: expires, cost: cost, isMissing: isMissing}
+	s.cost += cost
 	s.index[key] = i
 	if s.policy == LFU {
 		s.seq++
@@ -90,6 +110,7 @@ func (s *store[K, V]) put(key K, value V, expires int64, isMissing bool) {
 	} else {
 		s.pushBack(i)
 	}
+	return true
 }
 
 // touch records a use of node i.
@@ -126,6 +147,7 @@ func (s *store[K, V]) removeAt(i int32) {
 		s.unlink(i)
 	}
 	delete(s.index, s.nodes[i].key)
+	s.cost -= s.nodes[i].cost
 	s.nodes[i] = node[K, V]{} // drop references so the GC can reclaim them
 	s.free = append(s.free, i)
 }
@@ -138,12 +160,33 @@ func (s *store[K, V]) victim() int32 {
 	return s.head
 }
 
+// victimExcept returns the node to evict next other than node i. The store
+// must hold another node.
+func (s *store[K, V]) victimExcept(i int32) int32 {
+	if s.policy == LFU {
+		if s.heap[0] != i {
+			return s.heap[0]
+		}
+		// The next smallest element of a min-heap is one of the root's
+		// children.
+		if len(s.heap) > 2 && s.less(s.heap[2], s.heap[1]) {
+			return s.heap[2]
+		}
+		return s.heap[1]
+	}
+	if s.head != i {
+		return s.head
+	}
+	return s.nodes[i].next
+}
+
 // reset removes every entry, keeping the memory already allocated for reuse.
 func (s *store[K, V]) reset() {
 	clear(s.index)
 	clear(s.nodes) // drop references so the GC can reclaim them
 	s.nodes, s.free, s.heap = s.nodes[:0], s.free[:0], s.heap[:0]
 	s.head, s.tail = nilIndex, nilIndex
+	s.cost = 0
 }
 
 func (s *store[K, V]) pushBack(i int32) {

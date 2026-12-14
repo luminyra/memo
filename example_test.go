@@ -163,3 +163,20 @@ func ExampleConfig_shards() {
 	fmt.Println("cached products:", inventory.Len())
 	// Output: cached products: 8
 }
+
+func ExampleConfig_maxCost() {
+	// Cache rendered pages by their size: at most 1 KiB in total.
+	pages, err := memo.New(memo.Config[string, []byte]{
+		MaxCost: 1024,
+		Weigher: func(path string, body []byte) int64 { return int64(len(path) + len(body)) },
+	})
+	if err != nil {
+		panic(err)
+	}
+	pages.Set("/a", make([]byte, 400))
+	pages.Set("/b", make([]byte, 400))
+	pages.Set("/c", make([]byte, 400)) // evicts /a, the least recently used
+	pages.Set("/huge", make([]byte, 2048))
+	fmt.Println(pages.Has("/a"), pages.Has("/c"), pages.Has("/huge"), pages.Cost())
+	// Output: false true false 804
+}
