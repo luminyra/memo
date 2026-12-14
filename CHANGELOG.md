@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+Released as `v0.4.0`.
+
 ### Added
 
 - `Cache.Stats` returns hits, misses, Loader calls by outcome with their total time, evictions and expirations, for metrics such as a hit ratio. Counting adds no allocation; a hit stays at 0 allocations.
