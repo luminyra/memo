@@ -70,7 +70,11 @@ func TestIntegration(t *testing.T) {
 	}
 	source.Store(2)
 	check(t, a.Invalidate(ctx, "k"))
-	eventually(t, func() bool { return !peer.Has("k") })
+	// Wait for both passes before testing a cold refill. The second pass
+	// can evict a value that was loaded just after the first notification.
+	eventually(t, func() bool {
+		return a.Stats().InvalidationsSent == 2 && peer.Stats().InvalidationsReceived == 2 && !peer.Has("k")
+	})
 	read(peer, 2)
 	if a.Stats().InvalidationsReceived != 0 {
 		t.Fatal("self delivery")

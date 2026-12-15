@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [nats 0.2.1, redis 0.2.1] - 2026-12-15
+
+Released as `nats/v0.2.1`, `redis/v0.2.1`.
+
+- Require memo v0.7.0 so shared caches get delayed invalidation by default. Verify both notifications against real NATS and Redis servers.
+
 ## [0.7.0] - 2026-12-15
 
 Released as `v0.7.0`.
