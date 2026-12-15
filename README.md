@@ -230,7 +230,9 @@ Use [memo/nats](nats) when you already run NATS, or [memo/redis](redis) when you
 
 - For invalidation alone, set Broadcaster and Codec.Key. After committing a database change, call `err := cache.Invalidate(ctx, keys...)`. It always evicts locally, then deletes from Remote and publishes even if deletion failed. Handle the joined error separately from the committed write. Delivery is asynchronous and best effort. A missed message leaves old local data until TTL expiry. Reconnection purges the entire local cache, which can cause a burst of misses.
 - For a shared second level, set Remote, Loader, Codec.Key, Encode and Decode. Coalesced misses and background refreshes read L2 once per batch. Only remaining keys go to the loader. CacheMissing enables negative entries at both levels. Corrupt values are evicted and reloaded. Write-back is synchronous with a separate RemoteTimeout per operation (default 100 ms), outside the loader timeout. Remote errors reach OnRemoteError (get, set, delete or publish), never Get. Callbacks must be concurrency safe and return promptly. Clients must honor cancellation to release resources and prevent late writes.
-- RemoteTTL defaults to TTL and must cover it. Zero local TTL means infinite, so use finite TTLs for eventual recovery. A remote hit starts a fresh local TTL even during revalidation. Failed shared deletes can therefore extend staleness through the remaining L2 lifetime plus local TTL and any stale window. Invalidation does not fence concurrent database reads across processes.
+- RemoteTTL defaults to TTL and must cover it. Zero local TTL means infinite, so use finite TTLs for eventual recovery. A remote hit caps local freshness at the reported remaining lifetime. When the adapter has no expiry information, a failed invalidation can leave stale data for up to RemoteTTL plus local TTL and any stale window. Invalidation does not fence concurrent database reads across processes.
+- To catch writes that land after invalidation, set InvalidateRedelay on every replica to twice RemoteTimeout (200 ms with the default timeout). Zero disables this extra round. One worker per enabled cache coalesces keys, deletes again and repeats the notification so that readers also discard stale refills. A peer with recent writes schedules a compensating delete. Close cancels pending work. Delays beyond this window and delivery failures still require finite TTLs.
+- Shared caches index encoded keys for both entries and loads. Codec and remote operation panics are reported as failures of the corresponding operation. Keys must be unique, deterministic and valid UTF-8 for the bundled broadcasters. Monitor RemoteGetErrors, RemoteSetErrors, RemoteDeleteErrors and RemotePublishErrors for the breakdown.
 - Set, SetWithTTL, Delete and Purge stay local. There is no distributed Store because the loader reads the committed source of truth. Close stops subscriptions and leaves connections with their owner. Stats counts RemoteHits, RemoteMisses, InvalidationsSent and InvalidationsReceived by key, and RemoteErrors by failure.
 
 See [the runnable two-replica example](example_test.go) for the full lifecycle.
@@ -244,11 +246,20 @@ See [the runnable two-replica example](example_test.go) for the full lifecycle.
 - `MaxConcurrentLoads` caps the number of loader calls running at once. Loads beyond the cap queue in arrival order, and their callers can still give up through their contexts. A loader may read other keys from its own cache if it passes on the context it received: those nested loads skip the cap instead of waiting for the slot the loader holds.
 - A background reload under `StaleWhileRevalidate` has no caller waiting for it, so a loader panic there ends the program, like any unrecovered panic, unless `OnLoadError` is set; `OnLoadError` also reports every failed load. `GetMany` reloads the expired keys it serves with one loader call, together with its misses.
 - Expired entries are removed lazily, when they are read or evicted, so `Len` and `Cost` may briefly include them.
-- With a `Weigher`, every write and stored load is weighed while the shard's lock is held, so the `Weigher` must be fast and must not use the cache. Overwriting a key replaces its cost; if the entry grew past the budget, other entries are evicted, never the entry just written. A key cached as missing is weighed with the zero value, and a negative cost counts as zero. Reads never call the `Weigher`, so a hit costs the same with or without one.
+- With a `Weigher`, writes and loads are weighed outside the shard lock. Make the callback concurrency safe. Overwriting a key replaces its cost; if the entry grew past the budget, other entries are evicted, never the entry just written. A key cached as missing is weighed with the zero value, and a negative cost counts as zero. Reads never call the `Weigher`, so a hit costs the same with or without one.
 - `Peek`, `Has` and `All` read the cache without loading and without changing the eviction order.
 - One mutex protects each shard, one shard by default. Under heavy concurrent use, set `Shards`; see [Performance](#performance).
 
 ## Performance
+
+Current Apple M4 results with Go 1.27.5, medians of five 400 ms runs. LFU includes frequency aging and the periodic linear heap rebuild under the shard lock.
+
+| Operation | Time | Allocations |
+| --- | ---: | ---: |
+| Local Get hit | 14.87 ns | 0 |
+| Set with LRU eviction | 50.95 ns | 0 |
+| Set with LFU eviction | 120.1 ns | 0 |
+| Broadcast one invalidation and reinsert in a 100,000-entry cache | 194.7 ns | 0 |
 
 Local-only comparison on Apple M4, Go 1.27.5, median of 11 alternating runs per binary, 400 ms per benchmark. Both operations measured 0 B/op and 0 allocs/op on both versions.
 

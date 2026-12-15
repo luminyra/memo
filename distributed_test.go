@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luminyra/memo"
@@ -170,4 +171,98 @@ func TestDistributedValidation(t *testing.T) {
 			t.Fatal("accepted invalid config")
 		}
 	}
+}
+
+type panicking struct{ memotest.Remote }
+
+func (p *panicking) Get(context.Context, []string) (map[string]memo.RemoteEntry, error) { panic("get") }
+func (p *panicking) Set(context.Context, []memo.RemoteEntry, time.Duration) error       { panic("set") }
+func (p *panicking) Delete(context.Context, []string) error                             { panic("delete") }
+
+func TestAdapterPanics(t *testing.T) {
+	cfg := shared(new(panicking), map[string]int{"k": 7})
+	c := replica(t, cfg)
+	if v, _, err := c.Get(t.Context(), "k"); err != nil || v != 7 {
+		t.Fatal(v, err)
+	}
+	if c.Invalidate(t.Context(), "k") == nil || c.Stats().RemoteErrors != 3 {
+		t.Fatal(c.Stats())
+	}
+	cfg.Codec.Key = func(string) string { panic("key") }
+	c = replica(t, cfg)
+	c.Set("k", 1)
+	if v, _, _ := c.Get(t.Context(), "k"); v != 7 || c.Invalidate(t.Context(), "k") == nil {
+		t.Fatal(v)
+	}
+	r := new(memotest.Remote)
+	r.Set(t.Context(), []memo.RemoteEntry{{Key: "k"}}, 0)
+	cfg = shared(r, map[string]int{"k": 7})
+	cfg.Codec.Encode = func(int) ([]byte, error) { panic("encode") }
+	cfg.Codec.Decode = func([]byte) (int, error) { panic("decode") }
+	c = replica(t, cfg)
+	if v, _, _ := c.Get(t.Context(), "k"); v != 7 || c.Stats().RemoteErrors != 2 {
+		t.Fatal(v, c.Stats())
+	}
+}
+
+func TestReverseIndexOnEviction(t *testing.T) {
+	var bus memotest.Bus
+	cfg := shared(nil, nil)
+	cfg.Broadcaster = bus.NewBroadcaster()
+	cfg.Capacity = 2
+	count := 0
+	cfg.Codec.Key = func(k string) string { count++; return k }
+	c := replica(t, cfg)
+	for i := range 1000 {
+		c.Set(strconv.Itoa(i), 1)
+	}
+	before := count
+	bus.NewBroadcaster().Publish(t.Context(), []string{"1", "999"})
+	if count != before || c.Has("999") || !c.Has("998") {
+		t.Fatal(count, before)
+	}
+	c.Purge()
+}
+
+func BenchmarkReceive100K(b *testing.B) {
+	var bus memotest.Bus
+	cfg := shared(nil, nil)
+	cfg.Capacity = 100000
+	cfg.Broadcaster = bus.NewBroadcaster()
+	c, _ := memo.New(cfg)
+	defer c.Close()
+	for i := range cfg.Capacity {
+		c.Set(strconv.Itoa(i), 1)
+	}
+	other := bus.NewBroadcaster()
+	names := []string{"1"}
+	for b.Loop() {
+		other.Publish(b.Context(), names)
+		c.Set("1", 1)
+	}
+}
+
+type limitedTTL struct{ memotest.Remote }
+
+func (*limitedTTL) ValidateTTL(time.Duration) error { return offline }
+func TestSharedTTL(t *testing.T) {
+	if _, err := memo.New(shared(new(limitedTTL), nil)); !errors.Is(err, offline) {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		r := new(memotest.Remote)
+		r.Set(t.Context(), []memo.RemoteEntry{{Key: "k", Value: []byte("1")}}, time.Second)
+		c, err := memo.New(shared(r, map[string]int{"k": 2}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if v, _, _ := c.Get(t.Context(), "k"); v != 1 {
+			t.Fatal(v)
+		}
+		time.Sleep(2 * time.Second)
+		if v, _, _ := c.Get(t.Context(), "k"); v != 2 {
+			t.Fatal(v)
+		}
+	})
 }

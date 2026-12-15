@@ -34,6 +34,7 @@ type store[K comparable, V any] struct {
 	maxCost  int64 // math.MaxInt64 without a cost bound
 	cost     int64 // sum of the nodes' costs
 	index    map[K]int32
+	removed  func(K)
 	nodes    []node[K, V]
 	free     []int32
 
@@ -171,6 +172,9 @@ func (s *store[K, V]) removeAt(i int32) {
 		s.unlink(i)
 	}
 	delete(s.index, s.nodes[i].key)
+	if s.removed != nil {
+		s.removed(s.nodes[i].key)
+	}
 	s.cost -= s.nodes[i].cost
 	s.nodes[i] = node[K, V]{} // drop references so the GC can reclaim them
 	s.free = append(s.free, i)

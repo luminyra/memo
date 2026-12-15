@@ -26,7 +26,11 @@ func (r *Remote) Get(_ context.Context, keys []string) (map[string]memo.RemoteEn
 	out := map[string]memo.RemoteEntry{}
 	for _, k := range keys {
 		if i, ok := r.items[k]; ok && (i.expires.IsZero() || time.Now().Before(i.expires)) {
-			out[k] = i.entry
+			e := i.entry
+			if !i.expires.IsZero() {
+				e.RemainingTTL = time.Until(i.expires)
+			}
+			out[k] = e
 		}
 	}
 	return out, nil

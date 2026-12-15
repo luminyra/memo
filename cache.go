@@ -42,9 +42,8 @@ type Config[K comparable, V any] struct {
 
 	// Weigher returns the cost of an entry, called on every write and
 	// stored load. A key cached as missing is weighed with the zero V. A
-	// negative cost counts as zero. Weigher runs while the cache holds the
-	// lock of the key's shard, so it must be fast and must not use the
-	// cache. Without MaxCost, the costs are only summed for Cache.Cost.
+	// negative cost counts as zero. Weigher runs outside the shard lock and must be
+	// concurrency safe. Without MaxCost, costs are only summed for Cache.Cost.
 	Weigher func(key K, value V) int64
 
 	// Policy selects the entry to evict when the cache is full. The zero
@@ -119,7 +118,10 @@ type Config[K comparable, V any] struct {
 	Remote Remote
 	// RemoteTTL defaults to TTL. RemoteTimeout defaults to 100ms per operation.
 	RemoteTTL, RemoteTimeout time.Duration
-	Broadcaster              Broadcaster
+	// InvalidateRedelay schedules a second shared delete. Use twice
+	// RemoteTimeout to cover late writes. Zero disables delayed cleanup.
+	InvalidateRedelay time.Duration
+	Broadcaster       Broadcaster
 	// OnRemoteError reports get, set, delete and publish failures.
 	OnRemoteError func(op string, keys []string, err error)
 }
@@ -132,7 +134,7 @@ func (cfg Config[K, V]) validate() error {
 	if cfg.Remote != nil && (cfg.Loader == nil || cfg.Codec.Encode == nil || cfg.Codec.Decode == nil) {
 		errs = append(errs, errors.New("remote requires Loader, Codec.Encode and Codec.Decode"))
 	}
-	if cfg.RemoteTimeout < 0 || cfg.RemoteTTL < 0 || cfg.RemoteTTL != 0 && (cfg.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
+	if cfg.InvalidateRedelay < 0 || cfg.RemoteTimeout < 0 || cfg.RemoteTTL < 0 || cfg.RemoteTTL != 0 && (cfg.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
 		errs = append(errs, errors.New("remote timeout must be nonnegative and remote TTL must cover local TTL"))
 	}
 	if !cfg.Policy.isValid() {
@@ -195,8 +197,11 @@ type call[V any] struct {
 	// or purged during the load: the loaded value may predate that change,
 	// so it is passed to the waiters but not stored. A stale call is no
 	// longer in the in-flight map, so later misses start a fresh load.
-	stale   bool
-	revoked bool // distributed invalidation during shared write-back
+	stale        bool
+	name         string
+	badKey       bool
+	remoteExpiry int64
+	revoked      bool // distributed invalidation during shared write-back
 }
 
 // slotWait lets callers end a load's wait for a slot. A caller inside a
@@ -234,12 +239,17 @@ type Cache[K comparable, V any] struct {
 	loadNanos                                              atomic.Int64
 	remoteHits, remoteMisses, remoteErrors, sent, received atomic.Uint64
 	stop                                                   func() error
+	reverse                                                *reverseIndex[K]
+	cleanup                                                *redelays
+	byOp                                                   [4]atomic.Uint64
 }
 
 type shard[K comparable, V any] struct {
 	mu       sync.Mutex
 	store    store[K, V]
 	inflight map[K]*call[V]
+	names    map[K]string
+	reverse  *reverseIndex[K]
 	_        [64]byte // keep the locks of neighboring shards on separate cache lines
 }
 
@@ -254,6 +264,11 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	if cfg.RemoteTTL == 0 {
 		cfg.RemoteTTL = cfg.TTL
 	}
+	if v, ok := cfg.Remote.(interface{ ValidateTTL(time.Duration) error }); ok {
+		if _, err := guarded(func() (bool, error) { return true, v.ValidateTTL(cfg.RemoteTTL) }); err != nil {
+			return nil, err
+		}
+	}
 	n := max(cfg.Shards, 1)
 	perShard := (cfg.Capacity + n - 1) / n
 	if cfg.Capacity == 0 {
@@ -261,22 +276,35 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	}
 	costPerShard := cfg.MaxCost/int64(n) + min(cfg.MaxCost%int64(n), 1) // rounded up
 	c := &Cache[K, V]{cfg: cfg, epoch: time.Now(), seed: maphash.MakeSeed(), shards: make([]shard[K, V], n)}
+	if cfg.Remote != nil || cfg.Broadcaster != nil {
+		c.reverse = &reverseIndex[K]{keys: make(map[string]K)}
+	}
 	for i := range c.shards {
 		c.shards[i].store = newStore[K, V](cfg.Policy, perShard, costPerShard)
-		c.shards[i].inflight = make(map[K]*call[V])
+		sh := &c.shards[i]
+		sh.inflight = make(map[K]*call[V])
+		if c.reverse != nil {
+			sh.names = make(map[K]string)
+			sh.reverse = c.reverse
+			sh.store.removed = sh.forget
+		}
 	}
 	if cfg.MaxConcurrentLoads > 0 {
 		c.loads = conc.NewSemaphore(int64(cfg.MaxConcurrentLoads))
 	}
 	base, closeFn := context.WithCancelCause(context.Background())
 	c.loading, c.close = context.WithValue(base, loadingKey{}, c), closeFn
+	if cfg.Remote != nil && cfg.InvalidateRedelay > 0 {
+		c.cleanup = newRedelays(cfg.InvalidateRedelay)
+		go c.cleanLateWrites()
+	}
 	if cfg.Broadcaster != nil {
-		stop, err := cfg.Broadcaster.Subscribe(c.receive, c.Purge)
+		stop, err := guarded(func() (func() error, error) { return cfg.Broadcaster.Subscribe(c.receive, c.Purge) })
 		if err != nil {
 			closeFn(err)
 			return nil, fmt.Errorf("memo: subscribe: %w", err)
 		}
-		c.stop = sync.OnceValue(stop)
+		c.stop = sync.OnceValue(func() error { _, err := guarded(func() (bool, error) { return true, stop() }); return err })
 	}
 	return c, nil
 }
@@ -301,6 +329,7 @@ func invalidate[K comparable, V any](sh *shard[K, V], key K) {
 	if cl := sh.inflight[key]; cl != nil {
 		cl.stale = true
 		delete(sh.inflight, key)
+		sh.forget(key)
 	}
 }
 
@@ -314,7 +343,7 @@ func (c *Cache[K, V]) isLoading(ctx context.Context) bool {
 // must start it. A new load shares wait, or a new one if wait is nil, and
 // startLoad returns the wait it used. A caller from inside a Loader ends the
 // load's wait for a slot. It must be called with sh.mu held.
-func (c *Cache[K, V]) startLoad(ctx context.Context, sh *shard[K, V], key K, wait *slotWait) (*call[V], bool, *slotWait) {
+func (c *Cache[K, V]) startLoad(ctx context.Context, sh *shard[K, V], key K, wait *slotWait, name keyName) (*call[V], bool, *slotWait) {
 	cl, isNew := sh.inflight[key], false
 	if cl == nil {
 		isNew = true
@@ -322,7 +351,10 @@ func (c *Cache[K, V]) startLoad(ctx context.Context, sh *shard[K, V], key K, wai
 			wctx, skip := context.WithCancel(c.loading) // also ends on Close
 			wait = &slotWait{ctx: wctx, skip: skip}
 		}
-		cl = &call[V]{done: make(chan struct{}), wait: wait}
+		cl = &call[V]{done: make(chan struct{}), wait: wait, name: name.value, badKey: name.err != nil}
+		if name.err == nil {
+			sh.track(key, name.value)
+		}
 		sh.inflight[key] = cl
 	}
 	if cl.wait != nil && c.isLoading(ctx) {
@@ -356,6 +388,12 @@ func (c *Cache[K, V]) Set(key K, value V) {
 // A write, like a deletion, wins over a load of key that is running: that
 // load's result goes to the callers waiting for it but is not stored.
 func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
+	name := c.keyName(key, "set")
+	if name.err != nil {
+		c.Delete(key)
+		return
+	}
+	cost := c.weigh(key, value)
 	expires := c.expiry(ttl)
 	sh := c.shardFor(key)
 	sh.mu.Lock()
@@ -363,7 +401,9 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	if ttl < 0 {
 		sh.store.remove(key)
 	} else {
-		sh.store.put(key, value, expires, false, c.weigh(key, value))
+		if sh.store.put(key, value, expires, false, cost) {
+			sh.track(key, name.value)
+		}
 	}
 	sh.mu.Unlock()
 }
@@ -380,12 +420,16 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 // loading goroutine re-panics instead, unless Config.OnLoadError is set. A Loader that calls [runtime.Goexit]
 // fails the load with an error matching [conc.ErrGoexit].
 func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err error) {
+	var name keyName
+	if c.reverse != nil {
+		name = c.keyName(key, "get")
+	}
 	sh := c.shardFor(key)
 	sh.mu.Lock()
 	if entry, ok, reload := c.lookup(sh, key); ok {
 		var cl *call[V]
 		if reload {
-			cl, reload, _ = c.startLoad(context.Background(), sh, key, nil)
+			cl, reload, _ = c.startLoad(context.Background(), sh, key, nil, name)
 		}
 		sh.mu.Unlock()
 		if reload {
@@ -402,7 +446,7 @@ func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err 
 		sh.mu.Unlock()
 		return value, false, context.Cause(ctx)
 	}
-	cl, isNew, _ := c.startLoad(ctx, sh, key, nil)
+	cl, isNew, _ := c.startLoad(ctx, sh, key, nil, name)
 	cl.waiters++
 	sh.mu.Unlock()
 	if isNew {
@@ -440,13 +484,17 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 		if _, ok := result[key]; ok {
 			continue
 		}
+		var name keyName
+		if c.reverse != nil {
+			name = c.keyName(key, "get")
+		}
 		sh := c.shardFor(key)
 		sh.mu.Lock()
 		if entry, ok, reload := c.lookup(sh, key); ok {
 			if reload {
 				// Reloaded in the background, in the same Loader call as
 				// the misses and other expired keys.
-				wait = c.claimReload(sh, key, wait, &newKeys, &newCalls)
+				wait = c.claimReload(sh, key, wait, &newKeys, &newCalls, name)
 			}
 			sh.mu.Unlock()
 			if v, found := entry.Get(); found {
@@ -459,7 +507,7 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 			skipped = skipped || c.cfg.Loader != nil
 			continue
 		}
-		cl, isNew, w := c.startLoad(ctx, sh, key, wait)
+		cl, isNew, w := c.startLoad(ctx, sh, key, wait, name)
 		if isNew {
 			wait = w
 		}
@@ -513,8 +561,8 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 // GetMany, unless one is running, adding it to the batch in keys and calls
 // that shares wait. It returns the wait the batch uses. It must be called
 // with sh.mu held.
-func (c *Cache[K, V]) claimReload(sh *shard[K, V], key K, wait *slotWait, keys *[]K, calls *[]*call[V]) *slotWait {
-	if cl, isNew, w := c.startLoad(context.Background(), sh, key, wait); isNew {
+func (c *Cache[K, V]) claimReload(sh *shard[K, V], key K, wait *slotWait, keys *[]K, calls *[]*call[V], name keyName) *slotWait {
+	if cl, isNew, w := c.startLoad(context.Background(), sh, key, wait, name); isNew {
 		*keys, *calls = append(*keys, key), append(*calls, cl)
 		return w
 	}
@@ -643,6 +691,11 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 	isObserved := false
 	for i, key := range keys {
 		cl := calls[i]
+		v, ok := values[key]
+		var cost int64
+		if err == nil && p == nil && (ok || c.cfg.CacheMissing) {
+			cost = c.weigh(key, v)
+		}
 		sh := c.shardFor(key)
 		sh.mu.Lock()
 		if sh.inflight[key] == cl {
@@ -654,20 +707,21 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 		case err != nil:
 			cl.err = err
 		default:
-			v, ok := values[key]
 			switch {
-			case cl.stale:
+			case cl.stale || cl.badKey:
 				// The key changed during the load; keep the newer state.
-			case ok:
-				sh.store.put(key, v, c.expiry(c.cfg.TTL), false, c.weigh(key, v))
-			case c.cfg.CacheMissing:
-				var zero V
-				sh.store.put(key, zero, c.expiry(c.cfg.TTL), true, c.weigh(key, zero))
+			case ok || c.cfg.CacheMissing:
+				expires := c.expiry(c.cfg.TTL)
+				if cl.remoteExpiry != 0 && (expires == 0 || cl.remoteExpiry < expires) {
+					expires = cl.remoteExpiry
+				}
+				sh.store.put(key, v, expires, !ok, cost)
 			default:
 				sh.store.remove(key)
 			}
 			cl.value = fp.OptionOf(v, ok)
 		}
+		sh.forget(key)
 		isObserved = isObserved || cl.waiters > 0
 		close(cl.done)
 		sh.mu.Unlock()
@@ -756,6 +810,9 @@ func (c *Cache[K, V]) Purge() {
 		}
 		clear(sh.inflight)
 		sh.store.reset()
+		for k := range sh.names {
+			sh.forget(k)
+		}
 		sh.mu.Unlock()
 	}
 }
@@ -808,6 +865,7 @@ type Stats struct {
 	Expirations uint64
 	// Distributed hits, misses and invalidations count keys. Errors count failures.
 	RemoteHits, RemoteMisses, RemoteErrors, InvalidationsSent, InvalidationsReceived uint64
+	RemoteGetErrors, RemoteSetErrors, RemoteDeleteErrors, RemotePublishErrors        uint64
 }
 
 // Stats returns the cache's counters. Peek, Has, All, Set, Delete and Purge
@@ -815,6 +873,7 @@ type Stats struct {
 // allocation and no lock beyond those a lookup already takes.
 func (c *Cache[K, V]) Stats() Stats {
 	st := Stats{
+		RemoteGetErrors: c.byOp[0].Load(), RemoteSetErrors: c.byOp[1].Load(), RemoteDeleteErrors: c.byOp[2].Load(), RemotePublishErrors: c.byOp[3].Load(),
 		RemoteHits: c.remoteHits.Load(), RemoteMisses: c.remoteMisses.Load(), RemoteErrors: c.remoteErrors.Load(),
 		InvalidationsSent: c.sent.Load(), InvalidationsReceived: c.received.Load(),
 		LoadSuccesses: c.loadSuccesses.Load(),
