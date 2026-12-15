@@ -9,7 +9,7 @@ check:
 	$(MAKE) integration
 
 integration:
-	@set -e; id=$$(docker run -d --rm -p 127.0.0.1::4222 nats:2.12 --jetstream); \
+	@set -e; id=$$(docker run -d --rm -p 127.0.0.1::4222 nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6 --jetstream); \
 	trap 'docker rm -fv "$$id" >/dev/null' EXIT; \
 	export MEMO_ADDR=$$(docker port "$$id" 4222/tcp); \
 	$(GO) test -race -count=1 -tags=integration -coverprofile=coverage.out ./...; \
