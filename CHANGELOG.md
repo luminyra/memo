@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+Released as `v0.6.0`.
+
+- Index resident and loading keys, expose per-operation error counters and add optional delayed invalidation. The second delete is disabled by default. Set InvalidateRedelay to twice RemoteTimeout to enable it.
+
 - Index resident and loading keys for invalidation, cap freshness at the remaining remote TTL, isolate adapter failures and count errors by operation. Enable InvalidateRedelay at twice RemoteTimeout to repeat deletes after late writes. It defaults to zero (disabled).
 
 - Age LFU frequencies so yesterday’s hot keys can be evicted. Background reloads now use a non-nil context.
