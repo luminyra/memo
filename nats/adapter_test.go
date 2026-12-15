@@ -53,3 +53,17 @@ func TestLegacy(t *testing.T) {
 		t.Fatal(err, f.spec)
 	}
 }
+
+func TestLazyStartup(t *testing.T) {
+	nc, err := nats.Connect("nats://127.0.0.1:1", nats.RetryOnFailedConnect(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	b, _ := NewBroadcaster(nc, BroadcasterConfig{Name: "lazy"})
+	stop, err := b.Subscribe(func([]string) {}, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+}

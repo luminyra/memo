@@ -71,9 +71,12 @@ func (b *Broadcaster) Subscribe(fn func([]string), reset func()) (func() error, 
 		return nil, err
 	}
 	stop := sync.OnceValue(func() error { b.nc.RemoveStatusListener(status); return sub.Unsubscribe() })
-	if err = b.nc.FlushTimeout(2 * time.Second); err != nil {
-		stop()
-		return nil, err
+	// RetryOnFailedConnect queues the subscription until first connection.
+	if b.nc.IsConnected() {
+		if err = b.nc.FlushTimeout(2 * time.Second); err != nil {
+			stop()
+			return nil, err
+		}
 	}
 	go func() {
 		for range status {
