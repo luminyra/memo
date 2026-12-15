@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+- Add optional shared read-through caching, peer invalidation, distributed counters and in-memory test adapters. Close reports subscription shutdown errors when broadcasting is enabled.
+- Config and Stats have new fields. Use keyed literals when upgrading.
+
 ## [0.4.0] - 2026-12-15
 
 Released as `v0.4.0`.

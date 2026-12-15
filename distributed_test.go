@@ -1,0 +1,173 @@
+package memo_test
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/luminyra/memo"
+	"github.com/luminyra/memo/memotest"
+)
+
+type config = memo.Config[string, int]
+
+func shared(r memo.Remote, db map[string]int) config {
+	return config{Capacity: 10, TTL: time.Minute, Remote: r, Codec: memo.Codec[string, int]{
+		Key:    func(k string) string { return k },
+		Encode: func(v int) ([]byte, error) { return []byte(strconv.Itoa(v)), nil },
+		Decode: func(b []byte) (int, error) { return strconv.Atoi(string(b)) },
+	}, Loader: func(_ context.Context, keys []string) (map[string]int, error) {
+		out := map[string]int{}
+		for _, k := range keys {
+			if v, ok := db[k]; ok {
+				out[k] = v
+			}
+		}
+		return out, nil
+	}}
+}
+func replica(t *testing.T, cfg config) *memo.Cache[string, int] {
+	t.Helper()
+	c, err := memo.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return c
+}
+func TestReplicas(t *testing.T) {
+	ctx := t.Context()
+	var bus memotest.Bus
+	db := map[string]int{"a": 1, "b": 2}
+	cfg := shared(new(memotest.Remote), db)
+	cfg.CacheMissing = true
+	cfg.Broadcaster = bus.NewBroadcaster()
+	a := replica(t, cfg)
+	a.GetMany(ctx, []string{"a", "missing"})
+	peer := bus.NewBroadcaster()
+	cfg.Broadcaster = peer
+	load := cfg.Loader
+	cfg.Loader = func(ctx context.Context, keys []string) (map[string]int, error) {
+		if !slices.Equal(keys, []string{"b"}) && !slices.Equal(keys, []string{"a"}) {
+			t.Errorf("loader keys %v", keys)
+		}
+		return load(ctx, keys)
+	}
+	b := replica(t, cfg)
+	got, err := b.GetMany(ctx, []string{"a", "missing", "b"})
+	if err != nil || !maps.Equal(got, db) || b.Stats().RemoteHits != 2 || b.Stats().LoadSuccesses != 1 {
+		t.Fatal(got, err, b.Stats())
+	}
+	db["a"] = 3
+	if err := a.Invalidate(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, err := b.Get(ctx, "a"); err != nil || v != 3 || a.Stats().InvalidationsSent != 1 || b.Stats().InvalidationsReceived != 1 {
+		t.Fatal(v, err, b.Stats())
+	}
+	peer.Reconnect()
+	if b.Len() != 0 {
+		t.Fatal("reset")
+	}
+	cfg.CacheMissing = false
+	cfg.Loader = load
+	cfg.Broadcaster = nil
+	db["missing"] = 9
+	if v, _, _ := replica(t, cfg).Get(ctx, "missing"); v != 9 {
+		t.Fatal(v)
+	}
+}
+
+func TestInvalidateDuringLoad(t *testing.T) {
+	var bus memotest.Bus
+	other := bus.NewBroadcaster()
+	r := new(memotest.Remote)
+	cfg := shared(r, nil)
+	cfg.Broadcaster = bus.NewBroadcaster()
+	cfg.Loader = func(ctx context.Context, keys []string) (map[string]int, error) {
+		other.Publish(ctx, keys)
+		return map[string]int{"k": 1}, nil
+	}
+	c := replica(t, cfg)
+	v, _, err := c.Get(t.Context(), "k")
+	entries, _ := r.Get(t.Context(), []string{"k"})
+	if err != nil || v != 1 || c.Len() != 0 || len(entries) != 0 {
+		t.Fatal(v, err, entries)
+	}
+}
+
+var offline = errors.New("offline")
+
+type broken struct{ gate chan struct{} }
+
+func (b broken) Get(ctx context.Context, _ []string) (map[string]memo.RemoteEntry, error) {
+	if b.gate != nil {
+		<-b.gate
+	}
+	return nil, offline
+}
+func (broken) Set(context.Context, []memo.RemoteEntry, time.Duration) error { return offline }
+func (broken) Delete(context.Context, []string) error                       { return offline }
+func (broken) Publish(context.Context, []string) error                      { return offline }
+func (broken) Subscribe(func([]string), func()) (func() error, error) {
+	return func() error { return nil }, nil
+}
+
+func TestRemoteFailure(t *testing.T) {
+	for _, gate := range []chan struct{}{nil, make(chan struct{})} {
+		cfg := shared(broken{gate}, map[string]int{"k": 1})
+		cfg.Broadcaster = broken{}
+		cfg.RemoteTimeout = 10 * time.Millisecond
+		var ops []string
+		cfg.OnRemoteError = func(op string, _ []string, err error) {
+			ops = append(ops, op)
+			if gate != nil && op == "get" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Error(err)
+			}
+		}
+		c := replica(t, cfg)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		v, _, err := c.Get(ctx, "k")
+		cancel()
+		if gate != nil {
+			close(gate)
+		}
+		if v != 1 || err != nil {
+			t.Fatal(v, err)
+		}
+		err = c.Invalidate(t.Context(), "k")
+		if !errors.Is(err, offline) || c.Len() != 0 || c.Stats().RemoteErrors != 4 || !slices.Equal(ops, []string{"get", "set", "delete", "publish"}) {
+			t.Fatal(ops, err)
+		}
+	}
+}
+
+func TestBadSharedValue(t *testing.T) {
+	r := new(memotest.Remote)
+	r.Set(t.Context(), []memo.RemoteEntry{{Key: "k", Value: []byte("bad")}}, 0)
+	cfg := shared(r, map[string]int{"k": 7})
+	cfg.Codec.Encode = func(int) ([]byte, error) { return nil, offline }
+	var ops []string
+	cfg.OnRemoteError = func(op string, keys []string, err error) { ops = append(ops, op) }
+	c := replica(t, cfg)
+	v, _, err := c.Get(t.Context(), "k")
+	got, _ := r.Get(t.Context(), []string{"k"})
+	if err != nil || v != 7 || len(got) != 0 || !slices.Equal(ops, []string{"get", "set"}) {
+		t.Fatal(v, err, got, ops)
+	}
+}
+func TestDistributedValidation(t *testing.T) {
+	for _, cfg := range []config{{Capacity: 1, Remote: broken{}}, {Capacity: 1, Broadcaster: broken{}}, {Capacity: 1, TTL: time.Minute, RemoteTTL: time.Second}, {Capacity: 1, RemoteTimeout: -1}} {
+		if _, err := memo.New(cfg); err == nil {
+			t.Fatal("accepted invalid config")
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/luminyra/memo"
+	"github.com/luminyra/memo/memotest"
 )
 
 func Example() {
@@ -201,4 +202,44 @@ func ExampleCache_Stats() {
 	fmt.Printf("hits %d, misses %d, loads %d, ratio %.2f\n",
 		st.Hits, st.Misses, st.LoadSuccesses, float64(st.Hits)/float64(st.Hits+st.Misses))
 	// Output: hits 2, misses 2, loads 2, ratio 0.50
+}
+
+func ExampleCache_Invalidate() {
+	ctx := context.Background()
+	var bus memotest.Bus
+	var remote memotest.Remote
+	source := "Alice"
+	replica := func() *memo.Cache[string, string] {
+		c, err := memo.New(memo.Config[string, string]{
+			Capacity: 100, TTL: time.Minute, Remote: &remote,
+			Broadcaster: bus.NewBroadcaster(),
+			Codec: memo.Codec[string, string]{
+				Key:    func(k string) string { return k },
+				Encode: func(v string) ([]byte, error) { return []byte(v), nil },
+				Decode: func(b []byte) (string, error) { return string(b), nil },
+			},
+			Loader: func(context.Context, []string) (map[string]string, error) {
+				return map[string]string{"customer": source}, nil
+			},
+		})
+		if err != nil {
+			panic(err)
+		}
+		return c
+	}
+	a, b := replica(), replica()
+	defer a.Close()
+	defer b.Close()
+	a.Get(ctx, "customer")
+	fmt.Println(b.Get(ctx, "customer"))
+	fmt.Println(b.Stats().RemoteHits)
+	source = "Ada"
+	if err := a.Invalidate(ctx, "customer"); err != nil {
+		panic(err)
+	}
+	fmt.Println(b.Get(ctx, "customer"))
+	// Output:
+	// Alice true <nil>
+	// 1
+	// Ada true <nil>
 }

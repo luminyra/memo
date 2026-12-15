@@ -35,7 +35,7 @@ memo is a good fit when the same values are read far more often than they change
 - configuration or exchange rates fetched from another service,
 - expensive computations whose results can be reused for a few minutes.
 
-It is an **in-process** cache: each instance of your program has its own copy. If several servers must share one cache, or data must survive a restart, use Redis or a similar store instead.
+Each instance keeps its own local copy and can optionally [share values and invalidate peers](#distributed-caching).
 
 ## Install
 
@@ -224,6 +224,17 @@ synctest.Test(t, func(t *testing.T) {
 })
 ```
 
+## Distributed caching
+
+Use [memo/nats](nats) when you already run NATS, or [memo/redis](redis) when you already run Redis (for example for ward rate limits). Both implement the same interfaces. Switch the constructors in your composition root. Each replica needs its own Broadcaster instance per cache and a common namespace, key format and value schema. Use unique deterministic UTF-8 strings for Codec.Key. It runs under shard locks when matching a broadcast, so keep it fast and free of cache calls.
+
+- For invalidation alone, set Broadcaster and Codec.Key. After committing a database change, call `err := cache.Invalidate(ctx, keys...)`. It always evicts locally, then deletes from Remote and publishes even if deletion failed. Handle the joined error separately from the committed write. Delivery is asynchronous and best effort. A missed message leaves old local data until TTL expiry. Reconnection purges the entire local cache, which can cause a burst of misses.
+- For a shared second level, set Remote, Loader, Codec.Key, Encode and Decode. Coalesced misses and background refreshes read L2 once per batch. Only remaining keys go to the loader. CacheMissing enables negative entries at both levels. Corrupt values are evicted and reloaded. Write-back is synchronous with a separate RemoteTimeout per operation (default 100 ms), outside the loader timeout. Remote errors reach OnRemoteError (get, set, delete or publish), never Get. Callbacks must be concurrency safe and return promptly. Clients must honor cancellation to release resources and prevent late writes.
+- RemoteTTL defaults to TTL and must cover it. Zero local TTL means infinite, so use finite TTLs for eventual recovery. A remote hit starts a fresh local TTL even during revalidation. Failed shared deletes can therefore extend staleness through the remaining L2 lifetime plus local TTL and any stale window. Invalidation does not fence concurrent database reads across processes.
+- Set, SetWithTTL, Delete and Purge stay local. There is no distributed Store because the loader reads the committed source of truth. Close stops subscriptions and leaves connections with their owner. Stats counts RemoteHits, RemoteMisses, InvalidationsSent and InvalidationsReceived by key, and RemoteErrors by failure.
+
+See [the runnable two-replica example](example_test.go) for the full lifecycle.
+
 ## How it works
 
 - A `Cache` is safe for concurrent use. Concurrent misses for the same key wait for **one** loader call, and a caller that gives up (its context ends) does not cancel the load for the others.
@@ -238,6 +249,13 @@ synctest.Test(t, func(t *testing.T) {
 - One mutex protects each shard, one shard by default. Under heavy concurrent use, set `Shards`; see [Performance](#performance).
 
 ## Performance
+
+Local-only comparison on Apple M4, Go 1.27.5, median of 11 alternating runs per binary, 400 ms per benchmark. Both operations measured 0 B/op and 0 allocs/op on both versions.
+
+| Benchmark | v0.4.0 | v0.5.0 |
+| --- | ---: | ---: |
+| GetHit | 16.21 ns | 16.15 ns |
+| SetWithEviction/LRU | 50.07 ns | 49.50 ns |
 
 Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/arm64, 5 CPUs, median of 6 runs). Run them on your hardware for numbers that matter to you.
 

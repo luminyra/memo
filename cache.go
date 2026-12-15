@@ -113,10 +113,28 @@ type Config[K comparable, V any] struct {
 	// shard. Use about as many shards as busy goroutines, such as
 	// runtime.GOMAXPROCS(0), when profiling shows contention.
 	Shards int
+
+	// Codec.Key is required for either distributed feature.
+	Codec  Codec[K, V]
+	Remote Remote
+	// RemoteTTL defaults to TTL. RemoteTimeout defaults to 100ms per operation.
+	RemoteTTL, RemoteTimeout time.Duration
+	Broadcaster              Broadcaster
+	// OnRemoteError reports get, set, delete and publish failures.
+	OnRemoteError func(op string, keys []string, err error)
 }
 
 func (cfg Config[K, V]) validate() error {
 	var errs []error
+	if (cfg.Remote != nil || cfg.Broadcaster != nil) && cfg.Codec.Key == nil {
+		errs = append(errs, errors.New("distributed caching requires Codec.Key"))
+	}
+	if cfg.Remote != nil && (cfg.Loader == nil || cfg.Codec.Encode == nil || cfg.Codec.Decode == nil) {
+		errs = append(errs, errors.New("remote requires Loader, Codec.Encode and Codec.Decode"))
+	}
+	if cfg.RemoteTimeout < 0 || cfg.RemoteTTL < 0 || cfg.RemoteTTL != 0 && (cfg.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
+		errs = append(errs, errors.New("remote timeout must be nonnegative and remote TTL must cover local TTL"))
+	}
 	if !cfg.Policy.isValid() {
 		errs = append(errs, fmt.Errorf("unknown policy %d", int(cfg.Policy)))
 	}
@@ -177,7 +195,8 @@ type call[V any] struct {
 	// or purged during the load: the loaded value may predate that change,
 	// so it is passed to the waiters but not stored. A stale call is no
 	// longer in the in-flight map, so later misses start a fresh load.
-	stale bool
+	stale   bool
+	revoked bool // distributed invalidation during shared write-back
 }
 
 // slotWait lets callers end a load's wait for a slot. A caller inside a
@@ -211,8 +230,10 @@ type Cache[K comparable, V any] struct {
 	close   context.CancelCauseFunc
 
 	// Loader outcomes for Stats; loads span shards, so they are atomic.
-	loadSuccesses, loadFailures atomic.Uint64
-	loadNanos                   atomic.Int64
+	loadSuccesses, loadFailures                            atomic.Uint64
+	loadNanos                                              atomic.Int64
+	remoteHits, remoteMisses, remoteErrors, sent, received atomic.Uint64
+	stop                                                   func() error
 }
 
 type shard[K comparable, V any] struct {
@@ -226,6 +247,12 @@ type shard[K comparable, V any] struct {
 func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
+	}
+	if cfg.RemoteTimeout == 0 {
+		cfg.RemoteTimeout = 100 * time.Millisecond
+	}
+	if cfg.RemoteTTL == 0 {
+		cfg.RemoteTTL = cfg.TTL
 	}
 	n := max(cfg.Shards, 1)
 	perShard := (cfg.Capacity + n - 1) / n
@@ -243,16 +270,27 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	}
 	base, closeFn := context.WithCancelCause(context.Background())
 	c.loading, c.close = context.WithValue(base, loadingKey{}, c), closeFn
+	if cfg.Broadcaster != nil {
+		stop, err := cfg.Broadcaster.Subscribe(c.receive, c.Purge)
+		if err != nil {
+			closeFn(err)
+			return nil, fmt.Errorf("memo: subscribe: %w", err)
+		}
+		c.stop = sync.OnceValue(stop)
+	}
 	return c, nil
 }
 
 // Close cancels the context of every running Loader call with the cause
 // [ErrClosed], and makes later loads fail with ErrClosed without calling
 // the Loader. It does not wait for running Loader calls to return. Stored
-// entries can still be read, written and deleted. Close always returns nil,
-// so that a Cache is an [io.Closer]; calling it again does nothing.
+// entries can still be read, written and deleted. Close stops any subscription once
+// and returns its error. The caller owns the underlying connections.
 func (c *Cache[K, V]) Close() error {
 	c.close(ErrClosed)
+	if c.stop != nil {
+		return c.stop()
+	}
 	return nil
 }
 
@@ -562,6 +600,12 @@ func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
 		c.finishLoad(keys, calls, nil, context.Cause(c.loading), nil)
 		return
 	}
+	if c.cfg.Remote != nil {
+		keys, calls = c.readRemote(keys, calls)
+		if len(keys) == 0 {
+			return
+		}
+	}
 	ctx := c.loading
 	if c.cfg.LoadTimeout > 0 {
 		var cancel context.CancelFunc
@@ -580,6 +624,9 @@ func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
 			c.loadFailures.Add(1)
 		} else {
 			c.loadSuccesses.Add(1)
+			if c.cfg.Remote != nil {
+				c.writeRemote(keys, calls, values)
+			}
 		}
 		c.finishLoad(keys, calls, values, err, p)
 	})
@@ -686,10 +733,14 @@ func (c *Cache[K, V]) All() iter.Seq2[K, V] {
 // Delete removes key and reports whether it was present. A load of key that
 // is running is not stored when it finishes, as its result may predate the
 // deletion; the callers waiting for it still receive it.
-func (c *Cache[K, V]) Delete(key K) bool {
+func (c *Cache[K, V]) Delete(key K) bool { return c.remove(key, false) }
+func (c *Cache[K, V]) remove(key K, distributed bool) bool {
 	sh := c.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	if cl := sh.inflight[key]; cl != nil {
+		cl.revoked = distributed
+	}
 	invalidate(sh, key)
 	return sh.store.remove(key)
 }
@@ -755,6 +806,8 @@ type Stats struct {
 	Evictions uint64
 	// Expirations counts expired entries that a lookup removed.
 	Expirations uint64
+	// Distributed hits, misses and invalidations count keys. Errors count failures.
+	RemoteHits, RemoteMisses, RemoteErrors, InvalidationsSent, InvalidationsReceived uint64
 }
 
 // Stats returns the cache's counters. Peek, Has, All, Set, Delete and Purge
@@ -762,6 +815,8 @@ type Stats struct {
 // allocation and no lock beyond those a lookup already takes.
 func (c *Cache[K, V]) Stats() Stats {
 	st := Stats{
+		RemoteHits: c.remoteHits.Load(), RemoteMisses: c.remoteMisses.Load(), RemoteErrors: c.remoteErrors.Load(),
+		InvalidationsSent: c.sent.Load(), InvalidationsReceived: c.received.Load(),
 		LoadSuccesses: c.loadSuccesses.Load(),
 		LoadFailures:  c.loadFailures.Load(),
 		LoadTime:      time.Duration(c.loadNanos.Load()),
