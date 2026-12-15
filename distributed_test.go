@@ -50,6 +50,7 @@ func TestReplicas(t *testing.T) {
 	db := map[string]int{"a": 1, "b": 2}
 	cfg := shared(new(memotest.Remote), db)
 	cfg.CacheMissing = true
+	cfg.InvalidateRedelay = -1 // This test counts only the initial notification.
 	cfg.Broadcaster = bus.NewBroadcaster()
 	a := replica(t, cfg)
 	a.GetMany(ctx, []string{"a", "missing"})
@@ -85,6 +86,70 @@ func TestReplicas(t *testing.T) {
 	if v, _, _ := replica(t, cfg).Get(ctx, "missing"); v != 9 {
 		t.Fatal(v)
 	}
+}
+
+func TestInvalidateRedelay(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		timeout, delay, want time.Duration
+	}{
+		{"default", 0, 0, 200 * time.Millisecond},
+		{"twice timeout", 40 * time.Millisecond, 0, 80 * time.Millisecond},
+		{"custom", 40 * time.Millisecond, 15 * time.Millisecond, 15 * time.Millisecond},
+		{"disabled", 0, -time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				r := new(memotest.Remote)
+				cfg := shared(r, nil)
+				cfg.RemoteTimeout, cfg.InvalidateRedelay = tc.timeout, tc.delay
+				c := replica(t, cfg)
+				if err := c.Invalidate(ctx, "k"); err != nil {
+					t.Fatal(err)
+				}
+				// Simulate a write that arrived just after the first delete.
+				if err := r.Set(ctx, []memo.RemoteEntry{{Key: "k"}}, 0); err != nil {
+					t.Fatal(err)
+				}
+				check := func(want int) {
+					t.Helper()
+					synctest.Wait()
+					entries, err := r.Get(ctx, []string{"k"})
+					if err != nil || len(entries) != want {
+						t.Fatalf("remote entries = %v, %v, want %d", entries, err, want)
+					}
+				}
+				if tc.want == 0 {
+					time.Sleep(time.Second)
+					check(1)
+					return
+				}
+				time.Sleep(tc.want - time.Nanosecond)
+				check(1)
+				time.Sleep(time.Nanosecond)
+				check(0)
+			})
+		})
+	}
+}
+
+func TestBroadcastOnlyInvalidatesOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var bus memotest.Bus
+		cfg := shared(nil, nil)
+		cfg.Broadcaster = bus.NewBroadcaster()
+		c := replica(t, cfg)
+		if err := c.Invalidate(t.Context(), "k"); err != nil {
+			t.Fatal(err)
+		}
+		c.Set("k", 1)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !c.Has("k") || c.Stats().InvalidationsSent != 1 {
+			t.Fatal("broadcast-only cache repeated an invalidation")
+		}
+	})
 }
 
 func TestInvalidateDuringLoad(t *testing.T) {
@@ -127,6 +192,7 @@ func TestRemoteFailure(t *testing.T) {
 		cfg := shared(broken{gate}, map[string]int{"k": 1})
 		cfg.Broadcaster = broken{}
 		cfg.RemoteTimeout = 10 * time.Millisecond
+		cfg.InvalidateRedelay = -1 // Count only synchronous failures.
 		var ops []string
 		cfg.OnRemoteError = func(op string, _ []string, err error) {
 			ops = append(ops, op)
@@ -181,6 +247,7 @@ func (p *panicking) Delete(context.Context, []string) error                     
 
 func TestAdapterPanics(t *testing.T) {
 	cfg := shared(new(panicking), map[string]int{"k": 7})
+	cfg.InvalidateRedelay = -1 // Count only synchronous failures.
 	c := replica(t, cfg)
 	if v, _, err := c.Get(t.Context(), "k"); err != nil || v != 7 {
 		t.Fatal(v, err)

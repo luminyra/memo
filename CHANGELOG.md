@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+Released as `v0.7.0`.
+
+- With `Remote`, `Invalidate` now schedules a second delete by default and repeats the notification when configured. Zero `InvalidateRedelay` uses twice `RemoteTimeout` (200 ms by default). Set a positive delay to override it or a negative value to disable it. Local and broadcast-only caches are unchanged.
+
 ## [nats 0.2.0, redis 0.2.0] - 2026-12-15
 
 Released as `nats/v0.2.0`, `redis/v0.2.0`.

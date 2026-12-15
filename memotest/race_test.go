@@ -38,7 +38,7 @@ func (d *delayed) Publish(ctx context.Context, names []string) error {
 }
 
 func TestLateWrite(t *testing.T) {
-	for _, mode := range []string{"origin", "peer", "timeout", "closed"} {
+	for _, mode := range []string{"default", "origin", "peer", "timeout", "closed"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var bus Bus
@@ -48,8 +48,8 @@ func TestLateWrite(t *testing.T) {
 					cfg := memo.Config[string, byte]{Capacity: 2, Remote: r, Broadcaster: bus, TTL: time.Minute,
 						Codec:  memo.Codec[string, byte]{Key: func(k string) string { return k }, Encode: func(v byte) ([]byte, error) { return []byte{v}, nil }, Decode: func(b []byte) (byte, error) { return b[0], nil }},
 						Loader: func(context.Context, []string) (map[string]byte, error) { return map[string]byte{"k": source}, nil }}
-					if enabled {
-						cfg.InvalidateRedelay = 200 * time.Millisecond
+					if !enabled {
+						cfg.InvalidateRedelay = -1
 					}
 					c, err := memo.New(cfg)
 					if err != nil {
@@ -59,7 +59,7 @@ func TestLateWrite(t *testing.T) {
 				}
 				sender := &delayed{Broadcaster: bus.NewBroadcaster()}
 				a := makeReplica(sender, mode != "peer")
-				b := makeReplica(bus.NewBroadcaster(), mode == "peer")
+				b := makeReplica(bus.NewBroadcaster(), mode == "peer" || mode == "default")
 				defer a.Close()
 				defer b.Close()
 				done := make(chan struct{})
@@ -92,6 +92,8 @@ func TestLateWrite(t *testing.T) {
 				}
 				if mode == "peer" {
 					a.Delete("k")
+				} else if a.Stats().InvalidationsSent != 2 || b.Stats().InvalidationsReceived != 2 {
+					t.Fatalf("expected both invalidations, sent %d and received %d", a.Stats().InvalidationsSent, b.Stats().InvalidationsReceived)
 				}
 				for _, c := range []*memo.Cache[string, byte]{a, b} {
 					if v, ok, err := c.Get(t.Context(), "k"); err != nil || !ok || v != 2 {

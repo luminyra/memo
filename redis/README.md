@@ -8,7 +8,7 @@ Delivery is asynchronous. Keep finite TTLs to recover from message loss. Close c
 
 ## Two replicas
 
-Run with a clean local Redis server. The atomic value stands in for a committed database row.
+Run with a clean local Redis server. The atomic value stands in for a committed database row. With `Remote`, memo schedules a second delete and broadcast after twice `RemoteTimeout` (200 ms by default). Set `InvalidateRedelay` to a positive duration to change the delay or a negative duration to disable the second pass.
 
 ```go
 package main
@@ -42,7 +42,6 @@ func main() {
 		bus, err := backend.NewBroadcaster(client, backend.BroadcasterConfig{Name: "customers"})
 		check(err)
 		c, err := memo.New(memo.Config[string, string]{
-			InvalidateRedelay: 200 * time.Millisecond,
 			Capacity: 100, TTL: time.Minute, Remote: shared, Broadcaster: bus,
 			Codec: memo.Codec[string, string]{
 				Key:    func(k string) string { return k },

@@ -98,6 +98,8 @@ func (c *Cache[K, V]) send(ctx context.Context, op string, keys []string, fn fun
 
 // Invalidate evicts locally, deletes shared entries and then notifies peers.
 // Call after the source transaction commits. Both remote steps are attempted.
+// With Remote, a second pass runs in the background by default. Its errors
+// go to OnRemoteError. Set InvalidateRedelay below zero to skip it.
 func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
 	for _, k := range keys {
 		c.remove(k, true)

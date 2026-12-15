@@ -118,8 +118,9 @@ type Config[K comparable, V any] struct {
 	Remote Remote
 	// RemoteTTL defaults to TTL. RemoteTimeout defaults to 100ms per operation.
 	RemoteTTL, RemoteTimeout time.Duration
-	// InvalidateRedelay schedules a second shared delete. Use twice
-	// RemoteTimeout to cover late writes. Zero disables delayed cleanup.
+	// InvalidateRedelay schedules a second delete and notification when Remote
+	// is configured. Zero uses twice RemoteTimeout (200ms by default).
+	// A positive value sets the delay. A negative value disables cleanup.
 	InvalidateRedelay time.Duration
 	Broadcaster       Broadcaster
 	// OnRemoteError reports get, set, delete and publish failures.
@@ -134,7 +135,7 @@ func (cfg Config[K, V]) validate() error {
 	if cfg.Remote != nil && (cfg.Loader == nil || cfg.Codec.Encode == nil || cfg.Codec.Decode == nil) {
 		errs = append(errs, errors.New("remote requires Loader, Codec.Encode and Codec.Decode"))
 	}
-	if cfg.InvalidateRedelay < 0 || cfg.RemoteTimeout < 0 || cfg.RemoteTTL < 0 || cfg.RemoteTTL != 0 && (cfg.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
+	if cfg.RemoteTimeout < 0 || cfg.RemoteTTL < 0 || cfg.RemoteTTL != 0 && (cfg.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
 		errs = append(errs, errors.New("remote timeout must be nonnegative and remote TTL must cover local TTL"))
 	}
 	if !cfg.Policy.isValid() {
@@ -261,6 +262,13 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	if cfg.RemoteTimeout == 0 {
 		cfg.RemoteTimeout = 100 * time.Millisecond
 	}
+	if cfg.Remote != nil && cfg.InvalidateRedelay == 0 {
+		if cfg.RemoteTimeout > math.MaxInt64/2 {
+			cfg.InvalidateRedelay = math.MaxInt64
+		} else {
+			cfg.InvalidateRedelay = 2 * cfg.RemoteTimeout
+		}
+	}
 	if cfg.RemoteTTL == 0 {
 		cfg.RemoteTTL = cfg.TTL
 	}
@@ -312,8 +320,9 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 // Close cancels the context of every running Loader call with the cause
 // [ErrClosed], and makes later loads fail with ErrClosed without calling
 // the Loader. It does not wait for running Loader calls to return. Stored
-// entries can still be read, written and deleted. Close stops any subscription once
-// and returns its error. The caller owns the underlying connections.
+// entries can still be read, written and deleted. Close cancels pending
+// delayed deletes, stops any subscription once and returns its error.
+// The caller owns the underlying connections.
 func (c *Cache[K, V]) Close() error {
 	c.close(ErrClosed)
 	if c.stop != nil {
