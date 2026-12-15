@@ -1,0 +1,125 @@
+package nats
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/luminyra/conc"
+	"github.com/luminyra/memo"
+	nats "github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+type RemoteConfig struct {
+	Bucket   string
+	Replicas int
+	MaxBytes int64
+	Create   bool
+	// MaxAge is the bucket TTL when creating on servers without per-message TTL.
+	MaxAge      time.Duration
+	Concurrency int
+}
+type Remote struct {
+	js      jetstream.JetStream
+	kv      jetstream.KeyValue
+	stream  jetstream.Stream
+	prefix  string
+	perKey  bool
+	workers conc.Parallel
+}
+
+// NewRemote opens a dedicated KV bucket, optionally creating it.
+func NewRemote(ctx context.Context, js jetstream.JetStream, cfg RemoteConfig) (*Remote, error) {
+	if js == nil || cfg.Bucket == "" {
+		return nil, errors.New("memo/nats: JetStream and bucket required")
+	}
+	kv, err := js.KeyValue(ctx, cfg.Bucket)
+	if cfg.Create && errors.Is(err, jetstream.ErrBucketNotFound) {
+		spec := jetstream.KeyValueConfig{Bucket: cfg.Bucket, History: 1, Replicas: cfg.Replicas, MaxBytes: cfg.MaxBytes, LimitMarkerTTL: time.Minute}
+		kv, err = js.CreateKeyValue(ctx, spec)
+		if errors.Is(err, jetstream.ErrLimitMarkerTTLNotSupported) {
+			spec.LimitMarkerTTL = 0
+			spec.TTL = cfg.MaxAge
+			if spec.TTL == 0 {
+				spec.TTL = time.Minute
+			}
+			kv, err = js.CreateKeyValue(ctx, spec)
+		}
+		if errors.Is(err, jetstream.ErrBucketExists) {
+			kv, err = js.KeyValue(ctx, cfg.Bucket)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	stream, err := js.Stream(ctx, "KV_"+cfg.Bucket)
+	if err != nil {
+		return nil, err
+	}
+	spec := stream.CachedInfo().Config
+	if !spec.AllowMsgTTL && spec.MaxAge == 0 {
+		return nil, errors.New("memo/nats: existing bucket requires per-key TTL or MaxAge")
+	}
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = 16
+	}
+	return &Remote{js, kv, stream, "$KV." + cfg.Bucket + ".", spec.AllowMsgTTL, conc.Parallel{Limit: cfg.Concurrency}}, nil
+}
+
+func encode(k string) string {
+	if k == "" {
+		return "="
+	}
+	if base64.RawURLEncoding.EncodedLen(len(k)) > 255 {
+		return fmt.Sprintf("h.%x", sha256.Sum256([]byte(k)))
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(k))
+}
+
+// Get reads the KV stream directly to preserve custom headers, which KV.Get strips.
+func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.RemoteEntry, error) {
+	entries, err := r.workers.Map(ctx, keys, func(ctx context.Context, k string) (*memo.RemoteEntry, error) {
+		m, err := r.stream.GetLastMsgForSubject(ctx, r.prefix+encode(k))
+		if errors.Is(err, jetstream.ErrMsgNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if m.Header.Get("KV-Operation") != "" || m.Header.Get(jetstream.MarkerReasonHeader) != "" {
+			return nil, nil
+		}
+		return &memo.RemoteEntry{Key: k, Value: m.Data, Missing: m.Header.Get("Memo-Missing") == "1"}, nil
+	})
+	out := make(map[string]memo.RemoteEntry, len(entries))
+	for _, e := range entries {
+		if e != nil {
+			out[e.Key] = *e
+		}
+	}
+	return out, err
+}
+
+func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.Duration) error {
+	var opts []jetstream.PublishOpt
+	if r.perKey && ttl > 0 {
+		opts = append(opts, jetstream.WithMsgTTL(ttl))
+	}
+	return r.workers.ForEach(ctx, entries, func(ctx context.Context, e memo.RemoteEntry) error {
+		m := nats.NewMsg(r.prefix + encode(e.Key))
+		if e.Missing {
+			m.Header.Set("Memo-Missing", "1")
+		} else {
+			m.Data = e.Value
+		}
+		_, err := r.js.PublishMsg(ctx, m, opts...)
+		return err
+	})
+}
+func (r *Remote) Delete(ctx context.Context, keys []string) error {
+	return r.workers.ForEach(ctx, keys, func(ctx context.Context, k string) error { return r.kv.Purge(ctx, encode(k)) })
+}

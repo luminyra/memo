@@ -49,3 +49,8 @@ check: fmt-check tidy vet fix cover ## Run the same checks as CI
 
 clean: ## Remove files created by cover and bench
 	rm -f coverage.out bench.txt
+
+.PHONY: integration
+integration: ## Run both adapter suites against disposable Docker servers
+	$(MAKE) -C nats integration
+	$(MAKE) -C redis integration

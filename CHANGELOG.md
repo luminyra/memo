@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [nats 0.1.0, redis 0.1.0] - 2026-12-15
+
+- Add JetStream KV and Redis shared stores, Core NATS and Redis Pub/Sub invalidation and Docker integration suites.
+
 ## [0.5.0] - 2026-12-15
 
 - Add optional shared read-through caching, peer invalidation, distributed counters and in-memory test adapters. Close reports subscription shutdown errors when broadcasting is enabled.
