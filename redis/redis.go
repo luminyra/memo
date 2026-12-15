@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luminyra/memo"
 	redis "github.com/redis/go-redis/v9"
@@ -43,21 +44,35 @@ func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.Remote
 	if len(keys) == 0 {
 		return out, nil
 	}
-	values, err := r.client.MGet(ctx, r.names(keys)...).Result()
+	names := r.names(keys)
+	pipe := r.client.TxPipeline()
+	batch := pipe.MGet(ctx, names...)
+	ttl := make([]*redis.DurationCmd, len(names))
+	for i, k := range names {
+		ttl[i] = pipe.PTTL(ctx, k)
+	}
+	_, err := pipe.Exec(ctx)
+	values := batch.Val()
 	if err != nil {
 		return nil, err
 	}
+	var bad []string
 	for i, v := range values {
 		if v == nil {
 			continue
 		}
 		s, ok := v.(string)
 		if !ok || len(s) == 0 || s[0] != 0 && s != "\x01" {
-			return nil, errors.New("memo/redis: malformed entry")
+			bad = append(bad, keys[i])
+			continue
 		}
-		out[keys[i]] = memo.RemoteEntry{Key: keys[i], Value: []byte(s[1:]), Missing: s[0] == 1}
+		left := ttl[i].Val()
+		if left == 0 {
+			continue
+		}
+		out[keys[i]] = memo.RemoteEntry{Key: keys[i], Value: []byte(s[1:]), Missing: s[0] == 1, RemainingTTL: max(0, left)}
 	}
-	return out, nil
+	return out, r.Delete(ctx, bad)
 }
 func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.Duration) error {
 	pipe := r.client.Pipeline()
@@ -100,6 +115,11 @@ func NewBroadcaster(client redis.UniversalClient, cfg BroadcasterConfig) (*Broad
 	return &Broadcaster{client, "memo:invalidate:" + cfg.Name, rand.Text()}, nil
 }
 func (b *Broadcaster) Publish(ctx context.Context, keys []string) error {
+	for _, k := range keys {
+		if !utf8.ValidString(k) {
+			return errors.New("memo: invalidation key must be valid UTF-8")
+		}
+	}
 	data, _ := json.Marshal(event{b.id, keys})
 	return b.client.Publish(ctx, b.channel, data).Err()
 }
@@ -114,19 +134,38 @@ func (b *Broadcaster) Subscribe(fn func([]string), reset func()) (func() error, 
 		sub.Close()
 		return nil, err
 	}
-	ch := sub.ChannelWithSubscriptions()
+	// Read the socket directly. The go-redis channel API silently drops
+	// messages when its internal queue stays full.
+	reading, stop := context.WithCancel(context.Background())
 	go func() {
-		for msg := range ch {
+		for reading.Err() == nil {
+			msg, err := sub.Receive(reading)
+			if err != nil {
+				if reading.Err() != nil {
+					return
+				}
+				reset()
+				select {
+				case <-reading.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+				continue
+			}
 			switch m := msg.(type) {
 			case *redis.Subscription:
 				reset()
 			case *redis.Message:
 				var e event
-				if json.Unmarshal([]byte(m.Payload), &e) == nil && e.Origin != "" && e.Origin != b.id {
+				if json.Unmarshal([]byte(m.Payload), &e) != nil || e.Origin == "" {
+					reset()
+					continue
+				}
+				if e.Origin != b.id {
 					fn(e.Keys)
 				}
 			}
 		}
 	}()
-	return sync.OnceValue(sub.Close), nil
+	return sync.OnceValue(func() error { stop(); return sub.Close() }), nil
 }

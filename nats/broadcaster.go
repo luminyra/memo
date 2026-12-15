@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	nats "github.com/nats-io/nats.go"
 )
@@ -37,6 +38,11 @@ func NewBroadcaster(nc *nats.Conn, cfg BroadcasterConfig) (*Broadcaster, error) 
 
 // Publish splits oversized batches at key boundaries.
 func (b *Broadcaster) Publish(ctx context.Context, keys []string) error {
+	for _, k := range keys {
+		if !utf8.ValidString(k) {
+			return errors.New("memo: invalidation key must be valid UTF-8")
+		}
+	}
 	return b.split(ctx, keys, b.nc.MaxPayload())
 }
 func (b *Broadcaster) split(ctx context.Context, keys []string, limit int64) error {
@@ -62,7 +68,11 @@ func (b *Broadcaster) Subscribe(fn func([]string), reset func()) (func() error, 
 	status := b.nc.StatusChanged(nats.CONNECTED)
 	sub, err := b.nc.Subscribe(b.subject, func(m *nats.Msg) {
 		var e event
-		if json.Unmarshal(m.Data, &e) == nil && e.Origin != "" && e.Origin != b.id {
+		if json.Unmarshal(m.Data, &e) != nil || e.Origin == "" {
+			reset()
+			return
+		}
+		if e.Origin != b.id {
 			fn(e.Keys)
 		}
 	})
@@ -78,10 +88,22 @@ func (b *Broadcaster) Subscribe(fn func([]string), reset func()) (func() error, 
 			return nil, err
 		}
 	}
-	go func() {
-		for range status {
-			reset()
-		}
-	}()
+	go monitor(status, sub.StatusChanged(nats.SubscriptionSlowConsumer), reset)
 	return stop, nil
+}
+
+func monitor(conn <-chan nats.Status, slow <-chan nats.SubStatus, reset func()) {
+	for {
+		select {
+		case _, ok := <-conn:
+			if !ok {
+				return
+			}
+		case _, ok := <-slow:
+			if !ok {
+				return
+			}
+		}
+		reset()
+	}
 }

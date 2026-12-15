@@ -20,7 +20,9 @@ type RemoteConfig struct {
 	MaxBytes int64
 	Create   bool
 	// MaxAge is the bucket TTL when creating on servers without per-message TTL.
-	MaxAge      time.Duration
+	MaxAge time.Duration
+	// RemoteTTL is the intended entry lifetime for fallback validation.
+	RemoteTTL   time.Duration
 	Concurrency int
 }
 type Remote struct {
@@ -29,12 +31,13 @@ type Remote struct {
 	stream  jetstream.Stream
 	prefix  string
 	perKey  bool
+	maxAge  time.Duration
 	workers conc.Parallel
 }
 
 // NewRemote opens a dedicated KV bucket, optionally creating it.
 func NewRemote(ctx context.Context, js jetstream.JetStream, cfg RemoteConfig) (*Remote, error) {
-	if js == nil || cfg.Bucket == "" {
+	if js == nil || cfg.Bucket == "" || cfg.RemoteTTL < 0 || cfg.MaxAge < 0 {
 		return nil, errors.New("memo/nats: JetStream and bucket required")
 	}
 	kv, err := js.KeyValue(ctx, cfg.Bucket)
@@ -61,13 +64,28 @@ func NewRemote(ctx context.Context, js jetstream.JetStream, cfg RemoteConfig) (*
 		return nil, err
 	}
 	spec := stream.CachedInfo().Config
+	if spec.MaxMsgsPerSubject != 1 {
+		return nil, errors.New("memo/nats: bucket History must be 1")
+	}
 	if !spec.AllowMsgTTL && spec.MaxAge == 0 {
 		return nil, errors.New("memo/nats: existing bucket requires per-key TTL or MaxAge")
 	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 16
 	}
-	return &Remote{js, kv, stream, "$KV." + cfg.Bucket + ".", spec.AllowMsgTTL, conc.Parallel{Limit: cfg.Concurrency}}, nil
+	r := &Remote{js, kv, stream, "$KV." + cfg.Bucket + ".", spec.AllowMsgTTL, spec.MaxAge, conc.Parallel{Limit: cfg.Concurrency}}
+	if err := r.ValidateTTL(cfg.RemoteTTL); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// ValidateTTL also checks the actual cache TTL when memo.New attaches the adapter.
+func (r *Remote) ValidateTTL(ttl time.Duration) error {
+	if r.maxAge > 0 && ttl > r.maxAge {
+		return errors.New("memo/nats: bucket MaxAge is shorter than RemoteTTL")
+	}
+	return nil
 }
 
 func encode(k string) string {
@@ -93,7 +111,17 @@ func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.Remote
 		if m.Header.Get("KV-Operation") != "" || m.Header.Get(jetstream.MarkerReasonHeader) != "" {
 			return nil, nil
 		}
-		return &memo.RemoteEntry{Key: k, Value: m.Data, Missing: m.Header.Get("Memo-Missing") == "1"}, nil
+		ttl := r.maxAge
+		if v, _ := time.ParseDuration(m.Header.Get(jetstream.MsgTTLHeader)); v > 0 && (ttl == 0 || v < ttl) {
+			ttl = v
+		}
+		if ttl > 0 {
+			ttl = time.Until(m.Time.Add(ttl))
+			if ttl <= 0 {
+				return nil, nil
+			}
+		}
+		return &memo.RemoteEntry{Key: k, Value: m.Data, Missing: m.Header.Get("Memo-Missing") == "1", RemainingTTL: ttl}, nil
 	})
 	out := make(map[string]memo.RemoteEntry, len(entries))
 	for _, e := range entries {
@@ -105,6 +133,9 @@ func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.Remote
 }
 
 func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.Duration) error {
+	if err := r.ValidateTTL(ttl); err != nil {
+		return err
+	}
 	var opts []jetstream.PublishOpt
 	if r.perKey && ttl > 0 {
 		opts = append(opts, jetstream.WithMsgTTL(ttl))
@@ -121,5 +152,9 @@ func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.D
 	})
 }
 func (r *Remote) Delete(ctx context.Context, keys []string) error {
-	return r.workers.ForEach(ctx, keys, func(ctx context.Context, k string) error { return r.kv.Purge(ctx, encode(k)) })
+	var opts []jetstream.KVDeleteOpt
+	if r.perKey {
+		opts = append(opts, jetstream.PurgeTTL(time.Minute))
+	}
+	return r.workers.ForEach(ctx, keys, func(ctx context.Context, k string) error { return r.kv.Purge(ctx, encode(k), opts...) })
 }

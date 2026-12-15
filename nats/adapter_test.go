@@ -67,3 +67,20 @@ func TestLazyStartup(t *testing.T) {
 	}
 	stop()
 }
+
+func TestRejectInvalidUTF8(t *testing.T) {
+	if err := new(Broadcaster).Publish(t.Context(), []string{"ok", "\xff"}); err == nil {
+		t.Fatal("lossy key encoding")
+	}
+}
+
+func TestSlowConsumerResets(t *testing.T) {
+	slow := make(chan nats.SubStatus, 1)
+	slow <- nats.SubscriptionSlowConsumer
+	close(slow)
+	resets := 0
+	monitor(nil, slow, func() { resets++ })
+	if resets != 1 {
+		t.Fatal(resets)
+	}
+}

@@ -1,10 +1,10 @@
 # memo/nats
 
-Core NATS broadcasts at most once on `<Prefix>.<Name>` (default prefix `memo.invalidate`). Each sender ignores its own random ID. Large batches split at MaxPayload. A single oversized key fails. A connection status listener purges local state on reconnect without replacing the owner's handler.
+Core NATS broadcasts at most once on `<Prefix>.<Name>` (default prefix `memo.invalidate`). Each sender ignores its own random ID. Large batches split at MaxPayload. A single oversized key fails. Publish rejects invalid UTF-8 keys. Reconnects and slow-consumer notifications purge local state without replacing the owner's handler.
 
-Use a dedicated JetStream KV bucket with History 1. Keys use unpadded base64url, `=` for the empty key and `h.` plus SHA-256 hex above 255 encoded bytes. Negative entries carry `Memo-Missing: 1`. Reads use up to 16 concurrent requests by default. Deletes purge history.
+Use a dedicated JetStream KV bucket with History 1. Keys use unpadded base64url, `=` for the empty key and `h.` plus SHA-256 hex above 255 encoded bytes. Negative entries carry `Memo-Missing: 1`. Reads use up to 16 concurrent requests by default. Deletes purge history. Where supported, tombstones expire after one minute. Reads report the remaining lifetime to cap local freshness.
 
-Creation enables per-key TTL on NATS 2.11+ with LimitMarkerTTL. Older servers fall back to the bucket MaxAge (RemoteConfig.MaxAge, default one minute). Pre-existing buckets without per-key TTL need a finite MaxAge. Set that lifetime to the intended RemoteTTL since all keys then share it.
+Creation enables per-key TTL on NATS 2.11+ with LimitMarkerTTL. Older servers fall back to the bucket MaxAge (RemoteConfig.MaxAge, default one minute). Pre-existing buckets without per-key TTL need a finite MaxAge. Set that lifetime to the intended RemoteTTL since all keys then share it. NewRemote checks History and rejects a fallback lifetime shorter than RemoteConfig.RemoteTTL. memo.New also checks the effective RemoteTTL.
 
 Delivery is asynchronous. Keep finite TTLs to recover from message loss. Close caches before closing their shared client. Run `make check` for unit and Docker integration tests or `make integration` for the server suite.
 
@@ -48,6 +48,7 @@ func main() {
 		bus, err := backend.NewBroadcaster(client, backend.BroadcasterConfig{Name: "customers"})
 		check(err)
 		c, err := memo.New(memo.Config[string, string]{
+			InvalidateRedelay: 200 * time.Millisecond,
 			Capacity: 100, TTL: time.Minute, Remote: shared, Broadcaster: bus,
 			Codec: memo.Codec[string, string]{
 				Key:    func(k string) string { return k },

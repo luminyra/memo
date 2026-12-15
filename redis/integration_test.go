@@ -26,7 +26,11 @@ func TestIntegration(t *testing.T) {
 	check(t, err)
 
 	check(t, remote.Set(ctx, []memo.RemoteEntry{{Key: "", Missing: true}, {Key: "a", Value: []byte{1, 0}}}, time.Second))
-	entries, err := remote.Get(ctx, []string{"", "a", "absent"})
+	check(t, client.Set(ctx, remote.prefix+"bad", "bad", 0).Err())
+	entries, err := remote.Get(ctx, []string{"", "a", "absent", "bad"})
+	if entries["a"].RemainingTTL <= 0 || client.Exists(ctx, remote.prefix+"bad").Val() != 0 {
+		t.Fatal(entries)
+	}
 	check(t, err)
 	if len(entries) != 2 || !entries[""].Missing || string(entries["a"].Value) != "\x01\x00" {
 		t.Fatal(entries)
@@ -78,6 +82,9 @@ func TestIntegration(t *testing.T) {
 		t.Fatal("cold start hit source")
 	}
 
+	check(t, client.Publish(ctx, b.channel, "bad").Err())
+	eventually(t, func() bool { return !peer.Has("k") })
+	read(peer, 2)
 	check(t, client.Do(ctx, "CLIENT", "KILL", "TYPE", "pubsub").Err())
 	eventually(t, func() bool { return !peer.Has("k") })
 	check(t, client.Close())

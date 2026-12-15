@@ -36,6 +36,18 @@ func TestIntegration(t *testing.T) {
 	if _, err = NewRemote(ctx, js, RemoteConfig{Bucket: "unsafe"}); err == nil {
 		t.Fatal("accepted unbounded bucket")
 	}
+	for _, spec := range []jetstream.KeyValueConfig{{Bucket: "history", History: 2, TTL: time.Minute}, {Bucket: "short", TTL: time.Second}} {
+		_, err = js.CreateKeyValue(ctx, spec)
+		check(t, err)
+		if _, err = NewRemote(ctx, js, RemoteConfig{Bucket: spec.Bucket, RemoteTTL: time.Minute}); err == nil {
+			t.Fatal("unsafe bucket", spec.Bucket)
+		}
+	}
+	legacy, err := NewRemote(ctx, js, RemoteConfig{Bucket: "short"})
+	check(t, err)
+	if legacy.Set(ctx, nil, time.Minute) == nil {
+		t.Fatal("accepted long TTL")
+	}
 	if !remote.perKey {
 		t.Fatal("missing per-key TTL")
 	}
@@ -49,10 +61,15 @@ func TestIntegration(t *testing.T) {
 	check(t, remote.Set(ctx, []memo.RemoteEntry{{Key: "", Missing: true}, {Key: "a", Value: []byte{1, 0}}}, time.Second))
 	entries, err := remote.Get(ctx, []string{"", "a", "absent"})
 	check(t, err)
-	if len(entries) != 2 || !entries[""].Missing || string(entries["a"].Value) != "\x01\x00" {
+	if entries["a"].RemainingTTL <= 0 || len(entries) != 2 || !entries[""].Missing || string(entries["a"].Value) != "\x01\x00" {
 		t.Fatal(entries)
 	}
 	check(t, remote.Delete(ctx, []string{""}))
+	marker, err := remote.stream.GetLastMsgForSubject(ctx, remote.prefix+encode(""))
+	check(t, err)
+	if marker.Header.Get(jetstream.MsgTTLHeader) == "" {
+		t.Fatal("immortal marker")
+	}
 	entries, err = remote.Get(ctx, []string{""})
 	check(t, err)
 	if len(entries) != 0 {

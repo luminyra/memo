@@ -2,7 +2,7 @@
 
 Pass a go-redis UniversalClient for standalone, Sentinel or Cluster. The default key prefix is `memo:<name>:`, followed by `{name}:` and the key. A custom Prefix replaces only the first part. The hash tag keeps MGET and DEL in a single slot, so each cache consumes capacity on one shard. Use separate names to spread independent caches. Writes pipeline SET with PX for positive TTLs. Binary values start with a zero byte and a single byte 1 denotes a missing value.
 
-Pub/Sub uses `memo:invalidate:<name>`. Each sender ignores its own random ID. A new subscription acknowledgement after reconnect purges local entries.
+Pub/Sub uses `memo:invalidate:<name>`. Each sender ignores its own random ID. Publish rejects invalid UTF-8 keys. Direct subscription reads avoid channel overflow. Read errors, malformed notifications and resubscription purge local entries. Reads use MGET and PTTL in one transaction to cap local freshness. Malformed values are deleted individually and treated as misses.
 
 Delivery is asynchronous. Keep finite TTLs to recover from message loss. Close caches before closing their shared client. Run `make check` for unit and Docker integration tests or `make integration` for the server suite.
 
@@ -42,6 +42,7 @@ func main() {
 		bus, err := backend.NewBroadcaster(client, backend.BroadcasterConfig{Name: "customers"})
 		check(err)
 		c, err := memo.New(memo.Config[string, string]{
+			InvalidateRedelay: 200 * time.Millisecond,
 			Capacity: 100, TTL: time.Minute, Remote: shared, Broadcaster: bus,
 			Codec: memo.Codec[string, string]{
 				Key:    func(k string) string { return k },
