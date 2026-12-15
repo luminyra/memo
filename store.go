@@ -40,6 +40,7 @@ type store[K comparable, V any] struct {
 	head, tail int32   // LRU and FIFO list
 	heap       []int32 // LFU min-heap ordered by (freq, seq)
 	seq        uint64
+	sinceAge   int
 
 	// Counters for Cache.Stats, protected by the shard's lock like the rest.
 	hits, misses, evictions, expirations uint64
@@ -112,10 +113,27 @@ func (s *store[K, V]) put(key K, value V, expires int64, isMissing bool, cost in
 		s.seq++
 		s.nodes[i].freq, s.nodes[i].seq = 1, s.seq
 		s.heapPush(i)
+		s.age()
 	} else {
 		s.pushBack(i)
 	}
 	return true
+}
+
+// age halves frequencies after at least eight uses per resident item.
+// Halving introduces new ties, so rebuild the heap in linear time.
+func (s *store[K, V]) age() {
+	s.sinceAge++
+	if s.sinceAge < max(128, 8*len(s.heap)) {
+		return
+	}
+	s.sinceAge = 0
+	for _, i := range s.heap {
+		s.nodes[i].freq = max(1, s.nodes[i].freq/2)
+	}
+	for i := len(s.heap)/2 - 1; i >= 0; i-- {
+		s.down(i)
+	}
 }
 
 // touch records a use of node i.
@@ -133,6 +151,7 @@ func (s *store[K, V]) touch(i int32) {
 		}
 		s.nodes[i].seq = s.seq
 		s.down(int(s.nodes[i].pos)) // the node only grew, so it can only sink
+		s.age()
 	}
 }
 
@@ -193,6 +212,7 @@ func (s *store[K, V]) reset() {
 	s.nodes, s.free, s.heap = s.nodes[:0], s.free[:0], s.heap[:0]
 	s.head, s.tail = nilIndex, nilIndex
 	s.cost = 0
+	s.sinceAge = 0
 }
 
 func (s *store[K, V]) pushBack(i int32) {

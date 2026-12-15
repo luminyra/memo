@@ -170,7 +170,7 @@ Keys are spread over the shards by hash. Each shard holds `Capacity/Shards` entr
 | Policy | Evicts | Good for |
 | --- | --- | --- |
 | `memo.LRU` (default) | the entry read least recently | most workloads |
-| `memo.LFU` | the entry read least often | a stable set of popular keys |
+| `memo.LFU` | the least frequently used entry, halving counts after max(128, 8 × current entries) uses per shard | a stable set of popular keys |
 | `memo.FIFO` | the oldest entry | data that simply ages out |
 
 ### Bound the cache by bytes

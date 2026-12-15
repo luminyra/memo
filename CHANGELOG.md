@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- Age LFU frequencies so yesterday’s hot keys can be evicted. Background reloads now use a non-nil context.
+
 ## [nats 0.1.1] - 2026-12-15
 
 - Preserve lazy startup with RetryOnFailedConnect. Queue subscriptions during reconnect.

@@ -874,3 +874,23 @@ func TestLoadTimeoutAndClose(t *testing.T) {
 		}
 	})
 }
+
+func TestLFUAdaptsToNewWorkingSet(t *testing.T) {
+	c := mustNew(t, Config[int, int]{Capacity: 2, Shards: 1, Policy: LFU})
+	c.Set(1, 1)
+	for range 500 {
+		c.Get(t.Context(), 1)
+	}
+	hits := 0
+	for i := range 5000 {
+		k := 2 + i%2
+		if _, ok, _ := c.Get(t.Context(), k); ok {
+			hits++
+		} else {
+			c.Set(k, k)
+		}
+	}
+	if hits < 2500 {
+		t.Fatalf("only %d hits after working set changed", hits)
+	}
+}

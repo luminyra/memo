@@ -325,7 +325,7 @@ func (c *Cache[K, V]) startLoad(ctx context.Context, sh *shard[K, V], key K, wai
 		cl = &call[V]{done: make(chan struct{}), wait: wait}
 		sh.inflight[key] = cl
 	}
-	if cl.wait != nil && ctx != nil && c.isLoading(ctx) {
+	if cl.wait != nil && c.isLoading(ctx) {
 		cl.wait.skip()
 	}
 	return cl, isNew, wait
@@ -385,7 +385,7 @@ func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err 
 	if entry, ok, reload := c.lookup(sh, key); ok {
 		var cl *call[V]
 		if reload {
-			cl, reload, _ = c.startLoad(nil, sh, key, nil)
+			cl, reload, _ = c.startLoad(context.Background(), sh, key, nil)
 		}
 		sh.mu.Unlock()
 		if reload {
@@ -514,7 +514,7 @@ func (c *Cache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
 // that shares wait. It returns the wait the batch uses. It must be called
 // with sh.mu held.
 func (c *Cache[K, V]) claimReload(sh *shard[K, V], key K, wait *slotWait, keys *[]K, calls *[]*call[V]) *slotWait {
-	if cl, isNew, w := c.startLoad(nil, sh, key, wait); isNew {
+	if cl, isNew, w := c.startLoad(context.Background(), sh, key, wait); isNew {
 		*keys, *calls = append(*keys, key), append(*calls, cl)
 		return w
 	}

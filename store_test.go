@@ -18,6 +18,7 @@ type model struct {
 	freq     map[int]int    // LFU
 	lastUse  map[int]uint64 // LFU tie-break: older access is evicted first
 	clock    uint64
+	uses     int
 }
 
 func (m *model) has(k int) bool {
@@ -25,10 +26,21 @@ func (m *model) has(k int) bool {
 	return ok
 }
 
+func (m *model) age() {
+	m.uses++
+	if m.uses >= 128 && m.uses >= 8*len(m.freq) {
+		for k, n := range m.freq {
+			m.freq[k] = max(1, n/2)
+		}
+		m.uses = 0
+	}
+}
+
 func (m *model) use(k int) {
 	m.clock++
 	m.freq[k]++
 	m.lastUse[k] = m.clock
+	m.age()
 	if m.policy == LRU {
 		i := slices.Index(m.order, k)
 		m.order = append(slices.Delete(m.order, i, i+1), k)
@@ -68,6 +80,7 @@ func (m *model) put(k int) {
 	}
 	m.clock++
 	m.freq[k], m.lastUse[k] = 1, m.clock
+	m.age()
 	m.order = append(m.order, k)
 }
 

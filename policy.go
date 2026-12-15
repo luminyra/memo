@@ -6,7 +6,7 @@ type Policy int
 const (
 	// LRU evicts the least recently used entry.
 	LRU Policy = iota
-	// LFU evicts the least frequently used entry; ties go to the oldest access.
+	// LFU periodically halves use counts and evicts the least frequently used entry; ties go to the oldest access.
 	LFU
 	// FIFO evicts the oldest inserted entry, ignoring reads.
 	FIFO
