@@ -2,12 +2,12 @@ github.com/klauspost/compress v1.20.0 h1:a3C1ke2ohxFymNlb2HWAHjDeKCI90scRskErZkR
 github.com/klauspost/compress v1.20.0/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/luminyra/coll v0.1.2 h1:B5M4L97SoAKq3v9c8dU8gbfcUUCKtajZwD79IwZM+Hw=
 github.com/luminyra/coll v0.1.2/go.mod h1:KMnbacqVKclcE2bJinFOmZBV95NnD1yRd6xuq/kY7iA=
-github.com/luminyra/conc v0.3.0 h1:71mepUW75o14PoJvWDzyUjrDE3zu+4XPqkw4hzHwyXc=
-github.com/luminyra/conc v0.3.0/go.mod h1:wGEC8Q77KshiNth1dMiBZdFWc/IaQqQ5qmI9pHX3shk=
+github.com/luminyra/conc v0.4.0 h1:cDTZLWE9AH1j8HKOID4gF/ypaJZbNf1BXTz8GFTK2Hc=
+github.com/luminyra/conc v0.4.0/go.mod h1:wGEC8Q77KshiNth1dMiBZdFWc/IaQqQ5qmI9pHX3shk=
 github.com/luminyra/fp v0.3.0 h1:1pTdDi2gYOiZmXLiSzztl6QW+Ug6bxKJWpCMPjlMT+E=
 github.com/luminyra/fp v0.3.0/go.mod h1:PGgq34zIDXOg9MEN59SwlUvdlk0i7164DnqtDK+xYXA=
-github.com/luminyra/memo v0.5.0 h1:s5kco7RuNrisGvC20i8hgFBV7kMfmVlWi6k4CMVYeR4=
-github.com/luminyra/memo v0.5.0/go.mod h1:frItIWy1g+Wq2qPE0NI1bcOzao2uVM27t1ukWIpMNyM=
+github.com/luminyra/memo v0.6.0 h1:SeI9AUsWaUL+16pRO60jgfr6JtFlZIhOQPFmHXqWWHw=
+github.com/luminyra/memo v0.6.0/go.mod h1:alk+bncfzqiq1BFBfIFzNbPBobTyXFsKEYBQqpb0ocM=
 github.com/nats-io/nats.go v1.56.0 h1:z1p2yNGsIEoz1j6QhRMmZi4WEiaPBXBeg6qMIM27wzY=
 github.com/nats-io/nats.go v1.56.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
 github.com/nats-io/nkeys v0.4.16 h1:rd5oAuLOb8mnAycB0xleuEBNS1pVVnN0fv/FF34Eypg=

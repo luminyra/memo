@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [nats 0.2.0, redis 0.2.0] - 2026-12-15
+
+Released as `nats/v0.2.0`, `redis/v0.2.0`.
+
+- Reject non-UTF-8 broadcasts and purge on detected gaps. Redis isolates malformed values. NATS requires History 1, validates fallback MaxAge and expires purge markers where supported.
+
 ## [0.6.0] - 2026-12-15
 
 Released as `v0.6.0`.

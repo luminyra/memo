@@ -3,8 +3,8 @@ module github.com/luminyra/memo/nats
 go 1.27
 
 require (
-	github.com/luminyra/conc v0.3.0
-	github.com/luminyra/memo v0.5.0
+	github.com/luminyra/conc v0.4.0
+	github.com/luminyra/memo v0.6.0
 	github.com/nats-io/nats.go v1.56.0
 )
 
