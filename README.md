@@ -1,4 +1,4 @@
-<img align="right" src="https://images.luminyra.dev/luminyra/github/memo/logo.webp" alt="A golden key resting in one olive cache slot." width="96" height="96">
+<img align="right" src="https://images.luminyra.dev/luminyra/github/memo/logo-v5.webp" alt="An open wooden drawer with a coral index card at the front." width="96" height="96">
 
 # memo
 
