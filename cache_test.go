@@ -3,6 +3,7 @@ package memo
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -827,6 +828,39 @@ func TestOnLoadError(t *testing.T) {
 			t.Fatalf("Peek = %d after a failed reload; the stale value must expire", v)
 		}
 	})
+}
+
+func TestUnobservedPanicIsLogged(t *testing.T) {
+	var logs strings.Builder
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	synctest.Test(t, func(t *testing.T) {
+		var fail atomic.Bool
+		c := mustNew(t, Config[string, int]{
+			Capacity: 10, TTL: time.Minute, StaleWhileRevalidate: time.Minute,
+			Loader: func(context.Context, []string) (map[string]int, error) {
+				if fail.Load() {
+					panic("reload bug")
+				}
+				return map[string]int{"k": 1}, nil
+			},
+		})
+		c.Get(t.Context(), "k")
+		fail.Store(true)
+		time.Sleep(90 * time.Second)
+		// Without OnLoadError the background panic is logged, not raised
+		// again on the loading goroutine, which would end the program.
+		if v, _, _ := c.Get(t.Context(), "k"); v != 1 {
+			t.Fatalf("stale Get = %d", v)
+		}
+		synctest.Wait()
+		if v, ok := c.Peek("k"); ok {
+			t.Fatalf("Peek = %d after a failed reload; the stale value must expire", v)
+		}
+	})
+	if !strings.Contains(logs.String(), "reload bug") {
+		t.Fatalf("log = %q, want the Loader panic", logs.String())
+	}
 }
 
 func TestLoadTimeoutAndClose(t *testing.T) {

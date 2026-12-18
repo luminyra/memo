@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"iter"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"sync"
@@ -70,9 +71,8 @@ type Config[K comparable, V any] struct {
 	// a Loader and a TTL.
 	//
 	// Nobody waits for such a background reload, so a panic in the Loader
-	// during one is raised again on the loading goroutine and, as with any
-	// unrecovered panic, ends the program, unless OnLoadError is set. A
-	// Loader used with this option should not panic.
+	// during one goes to OnLoadError, or is logged with [slog] when that is
+	// nil, rather than ending the program.
 	//
 	// GetMany reloads the expired keys it serves with a single Loader call,
 	// together with its misses.
@@ -80,8 +80,7 @@ type Config[K comparable, V any] struct {
 
 	// OnLoadError, when set, is called with the keys and error of every
 	// failed load, including background reloads that no caller waits for.
-	// A Loader panic is passed to it as a [conc.Panic]; when no caller waits
-	// for the load, the panic then no longer ends the program. It runs on
+	// A Loader panic is passed to it as a [conc.Panic]. It runs on
 	// the loading goroutine after the waiters have been released, and must
 	// be safe for concurrent use.
 	OnLoadError func(keys []K, err error)
@@ -425,8 +424,9 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 // ctx returns its cause without starting a load.
 //
 // If the Loader panics, Get re-panics with a [conc.Panic] holding the
-// original value and stack. If no caller is waiting for the load, the
-// loading goroutine re-panics instead, unless Config.OnLoadError is set. A Loader that calls [runtime.Goexit]
+// original value and stack. If no caller is waiting for the load, the panic
+// goes to Config.OnLoadError, or is logged with [slog] when that is nil. A
+// Loader that calls [runtime.Goexit]
 // fails the load with an error matching [conc.ErrGoexit].
 func (c *Cache[K, V]) Get(ctx context.Context, key K) (value V, found bool, err error) {
 	var name keyName
@@ -691,8 +691,8 @@ func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
 
 // finishLoad writes the outcome of a Loader call back to the cache, publishes
 // it to the waiters and removes the calls from the in-flight maps. A panic
-// that no waiter will observe is re-panicked here, as an unrecovered panic in
-// the Loader would be, unless OnLoadError takes it.
+// that no waiter will observe is logged when OnLoadError does not take it: it
+// is never raised again on the loading goroutine, which would end the program.
 func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err error, p *conc.Panic) {
 	if err != nil && err != ErrClosed {
 		err = fmt.Errorf("memo: load: %w", err)
@@ -745,7 +745,7 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 		return
 	}
 	if p != nil && !isObserved {
-		panic(*p)
+		slog.Error("memo: Loader panicked with no caller waiting", "keys", len(keys), "error", *p)
 	}
 }
 

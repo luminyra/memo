@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- A Loader panic that no caller waits for, such as one in a `StaleWhileRevalidate` background reload, is now logged with `slog` when `OnLoadError` is unset instead of ending the program.
+
 ## [nats 0.2.1, redis 0.2.1] - 2026-12-15
 
 Released as `nats/v0.2.1`, `redis/v0.2.1`.
