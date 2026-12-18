@@ -37,12 +37,20 @@
 //
 // A Cache is safe for concurrent use. Config.Shards splits it into
 // independently locked parts for heavily concurrent workloads, and writes
-// reuse memory instead of allocating. [Cache.All] iterates over a snapshot of
-// the fresh entries. Expired entries are removed lazily on access or when
+// reuse memory instead of allocating. [Cache.All] iterates over the fresh
+// entries one shard at a time, seeing each shard as it was when iteration
+// reached it. Expired entries are removed lazily on access or when
 // evicted, so [Cache.Len] may count entries that have expired but have not
 // been removed yet. Time-dependent behavior uses the [time] package directly,
 // so tests can control it with [testing/synctest]. [Cache.Stats] counts
 // hits, misses, loads, evictions and expirations for metrics.
+//
+// # Distributed caching
+//
+// [Config.Distributed] shares a cache with other processes: a [Remote]
+// second level read before the Loader, a [Broadcaster] that carries
+// [Cache.Invalidate] to the other replicas, or both. Its settings are
+// grouped in [DistributedConfig]; a nil Distributed keeps the cache local.
 //
 // The package is inspired by samber/hot and the HTTP stale-while-revalidate
 // cache directive.

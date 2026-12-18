@@ -226,13 +226,29 @@ synctest.Test(t, func(t *testing.T) {
 
 ## Distributed caching
 
+The settings for sharing a cache between processes live in `Config.Distributed`, a `*memo.DistributedConfig`; leave it nil for a local cache. Local cache and loader settings stay directly in `Config`:
+
+```go
+cache, err := memo.New(memo.Config[string, Customer]{
+	Capacity: 10_000,
+	TTL:      time.Minute,
+	Loader:   loadCustomers,
+	Distributed: &memo.DistributedConfig[string, Customer]{
+		Remote:      remote,      // shared second level, optional
+		Broadcaster: broadcaster, // invalidation between replicas, optional
+		Codec:       codec,       // Key always; Encode and Decode with Remote
+		OnError:     func(op string, keys []string, err error) { log.Printf("memo %s: %v", op, err) },
+	},
+})
+```
+
 Use [memo/nats](nats) when you already run NATS, or [memo/redis](redis) when you already run Redis (for example for ward rate limits). Both implement the same interfaces. Switch the constructors in your composition root. Each replica needs its own Broadcaster instance per cache and a common namespace, key format and value schema. Use unique deterministic UTF-8 strings for Codec.Key. Incoming notifications use a reverse index to match keys without calling Codec.Key under shard locks.
 
-- For invalidation alone, set Broadcaster and Codec.Key. After committing a database change, call `err := cache.Invalidate(ctx, keys...)`. It always evicts locally, then deletes from Remote and publishes even if deletion failed. Handle the joined error separately from the committed write. Delivery is asynchronous and best effort. A missed message leaves old local data until TTL expiry. Reconnection purges the entire local cache, which can cause a burst of misses.
-- For a shared second level, set Remote, Loader, Codec.Key, Encode and Decode. Coalesced misses and background refreshes read L2 once per batch. Only remaining keys go to the loader. CacheMissing enables negative entries at both levels. Corrupt values are evicted and reloaded. Write-back is synchronous with a separate RemoteTimeout per operation (default 100 ms), outside the loader timeout. Remote errors reach OnRemoteError (get, set, delete or publish), never Get. Callbacks must be concurrency safe and return promptly. Clients must honor cancellation to release resources and prevent late writes.
-- RemoteTTL defaults to TTL and must cover it. Zero local TTL means infinite, so use finite TTLs for eventual recovery. A remote hit caps local freshness at the reported remaining lifetime. When the adapter has no expiry information, a failed invalidation can leave stale data for up to RemoteTTL plus local TTL and any stale window. Invalidation does not fence concurrent database reads across processes.
-- With `Remote`, `Invalidate` schedules a second delete by default to catch late writes. A zero `InvalidateRedelay` uses twice `RemoteTimeout` (200 ms by default). A positive value sets the delay. A negative value disables delayed cleanup. Local caches and caches with only a broadcaster start no cleanup worker.
-- One worker per enabled cache coalesces keys, deletes them again, evicts local refills and repeats the notification when a broadcaster is present. Peers with recent or pending writes also schedule a delete. This can evict a fresh refill. Background failures go to `OnRemoteError`. Call `Close` to cancel pending work. Keep finite TTLs to cover writes later than the delay and missed notifications.
+- For invalidation alone, set `Distributed.Broadcaster` and `Distributed.Codec.Key`. After committing a database change, call `err := cache.Invalidate(ctx, keys...)`. It always evicts locally, then deletes from Remote and publishes even if deletion failed. Handle the joined error separately from the committed write. Delivery is asynchronous and best effort. A missed message leaves old local data until TTL expiry. Reconnection purges the entire local cache, which can cause a burst of misses.
+- For a shared second level, set `Loader` and `Distributed.Remote`, with `Codec.Key`, `Encode` and `Decode`. Coalesced misses and background refreshes read L2 once per batch. Only remaining keys go to the loader. CacheMissing enables negative entries at both levels. Corrupt values are evicted and reloaded. Write-back is synchronous with a separate `Distributed.Timeout` per operation (default 100 ms), outside the loader timeout. Remote errors reach `Distributed.OnError` (get, set, delete or publish), never Get. Callbacks must be concurrency safe and return promptly. Clients must honor cancellation to release resources and prevent late writes.
+- `Distributed.RemoteTTL` defaults to `TTL` and must cover it. Zero local TTL means infinite, so use finite TTLs for eventual recovery. A remote hit caps local freshness at the reported remaining lifetime. When the adapter has no expiry information, a failed invalidation can leave stale data for up to RemoteTTL plus local TTL and any stale window. Invalidation does not fence concurrent database reads across processes.
+- With `Remote`, `Invalidate` schedules a second delete by default to catch late writes. A zero `Distributed.InvalidateRedelay` uses twice `Distributed.Timeout` (200 ms by default). A positive value sets the delay. A negative value disables delayed cleanup. Local caches and caches with only a broadcaster start no cleanup worker.
+- One worker per enabled cache coalesces keys, deletes them again, evicts local refills and repeats the notification when a broadcaster is present. Peers with recent or pending writes also schedule a delete. This can evict a fresh refill. Background failures go to `Distributed.OnError`. Call `Close` to cancel pending work. Keep finite TTLs to cover writes later than the delay and missed notifications.
 - Shared caches index encoded keys for both entries and loads. Codec and remote operation panics are reported as failures of the corresponding operation. Keys must be unique, deterministic and valid UTF-8 for the bundled broadcasters. Monitor RemoteGetErrors, RemoteSetErrors, RemoteDeleteErrors and RemotePublishErrors for the breakdown.
 - Set, SetWithTTL, Delete and Purge stay local. There is no distributed Store because the loader reads the committed source of truth. Close stops subscriptions and leaves connections with their owner. Stats counts RemoteHits, RemoteMisses, InvalidationsSent and InvalidationsReceived by key, and RemoteErrors by failure.
 
@@ -249,6 +265,7 @@ See [the runnable two-replica example](example_test.go) for the full lifecycle.
 - Expired entries are removed lazily, when they are read or evicted, so `Len` and `Cost` may briefly include them.
 - With a `Weigher`, writes and loads are weighed outside the shard lock. Make the callback concurrency safe. Overwriting a key replaces its cost; if the entry grew past the budget, other entries are evicted, never the entry just written. A key cached as missing is weighed with the zero value, and a negative cost counts as zero. Reads never call the `Weigher`, so a hit costs the same with or without one.
 - `Peek`, `Has` and `All` read the cache without loading and without changing the eviction order.
+- `All` copies one shard at a time under that shard's lock and yields the copies with no lock held, so the loop body may use the cache and memory grows with the largest shard, not the whole cache. Each shard is seen as it was when iteration reached it; shards are not seen at the same moment, so `All` is not a snapshot of a cache with several shards. Every key is yielded at most once.
 - One mutex protects each shard, one shard by default. Under heavy concurrent use, set `Shards`; see [Performance](#performance).
 
 ## Performance

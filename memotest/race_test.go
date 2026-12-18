@@ -45,11 +45,12 @@ func TestLateWrite(t *testing.T) {
 				r := &heldWrite{started: make(chan struct{}), release: make(chan struct{})}
 				source := byte(1)
 				makeReplica := func(bus memo.Broadcaster, enabled bool) *memo.Cache[string, byte] {
-					cfg := memo.Config[string, byte]{Capacity: 2, Remote: r, Broadcaster: bus, TTL: time.Minute,
-						Codec:  memo.Codec[string, byte]{Key: func(k string) string { return k }, Encode: func(v byte) ([]byte, error) { return []byte{v}, nil }, Decode: func(b []byte) (byte, error) { return b[0], nil }},
+					cfg := memo.Config[string, byte]{Capacity: 2, TTL: time.Minute,
+						Distributed: &memo.DistributedConfig[string, byte]{Remote: r, Broadcaster: bus,
+							Codec: memo.Codec[string, byte]{Key: func(k string) string { return k }, Encode: func(v byte) ([]byte, error) { return []byte{v}, nil }, Decode: func(b []byte) (byte, error) { return b[0], nil }}},
 						Loader: func(context.Context, []string) (map[string]byte, error) { return map[string]byte{"k": source}, nil }}
 					if !enabled {
-						cfg.InvalidateRedelay = -1
+						cfg.Distributed.InvalidateRedelay = -1
 					}
 					c, err := memo.New(cfg)
 					if err != nil {

@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the settings for sharing a cache between processes moved from `Config` into `Config.Distributed`, a `*DistributedConfig[K, V]`; nil keeps the cache local. Local cache and loader settings stay in `Config`. Migrate `Codec`, `Remote`, `RemoteTTL`, `Broadcaster` and `InvalidateRedelay` to the same names in `DistributedConfig`, `RemoteTimeout` to `DistributedConfig.Timeout` and `OnRemoteError` to `DistributedConfig.OnError`. A `DistributedConfig` with neither `Remote` nor `Broadcaster` is rejected by `New`. `New` copies it, so later changes to the caller's struct do not reach the cache.
+- `Cache.All` no longer copies the whole cache before the loop starts. It copies one shard at a time under that shard's lock when iteration reaches it and yields with no lock held, so memory grows with the largest shard instead of the whole cache. Each shard is seen as it was when iteration reached it, not all shards at one moment; with one shard the result is a snapshot as before. Entries are read when ranging, not when `All` is called.
+
 ## [0.8.0] - 2026-12-18
 
 Released as `v0.8.0`.

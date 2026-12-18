@@ -291,6 +291,72 @@ func TestAll(t *testing.T) {
 	})
 }
 
+func TestAllReadsShardsAsItGoes(t *testing.T) {
+	c := mustNew(t, Config[int, int]{Capacity: 1000, Shards: 8})
+	entries := c.All() // nothing is read yet
+	for i := range 100 {
+		c.Set(i, i)
+	}
+	seen := make(map[int]int)
+	first := true
+	for k, v := range entries {
+		if _, dup := seen[k]; dup {
+			t.Fatalf("key %d yielded twice", k)
+		}
+		seen[k] = v
+		if first {
+			// No lock is held: the body may write the cache. The shard
+			// being yielded was copied already, so its keys keep their
+			// old values; keys of later shards show the new ones.
+			first = false
+			for i := range 100 {
+				c.Set(i, i+1000)
+			}
+			c.Set(100, 1100)
+		}
+	}
+	if len(seen) < 100 || len(seen) > 101 {
+		t.Fatalf("All yielded %d keys, want 100 or 101", len(seen))
+	}
+	var old int
+	for k, v := range seen {
+		switch v {
+		case k:
+			old++
+		case k + 1000:
+		default:
+			t.Fatalf("key %d has value %d", k, v)
+		}
+	}
+	// Only the shards copied before the writes, here the first, keep old
+	// values; with 8 shards and 100 keys some later shard sees the new ones.
+	if old == 0 || old == len(seen) {
+		t.Fatalf("%d of %d keys kept their old value", old, len(seen))
+	}
+	// A new range starts afresh and sees every write.
+	for k, v := range entries {
+		if v != k+1000 {
+			t.Fatalf("second range: key %d has value %d", k, v)
+		}
+	}
+}
+
+func TestAllSingleShardIsASnapshot(t *testing.T) {
+	c := mustNew(t, Config[int, int]{Capacity: 10})
+	c.Set(1, 1)
+	c.Set(2, 2)
+	got := make(map[int]int)
+	for k, v := range c.All() {
+		got[k] = v
+		c.Delete(1)
+		c.Delete(2)
+		c.Set(3, 3)
+	}
+	if !maps.Equal(got, map[int]int{1: 1, 2: 2}) {
+		t.Fatalf("All = %v, want the entries at the start of the range", got)
+	}
+}
+
 func TestDeleteAndPurge(t *testing.T) {
 	c := mustNew(t, Config[int, int]{Capacity: 10, Policy: LFU})
 	c.Set(1, 1)

@@ -17,11 +17,11 @@ import (
 type config = memo.Config[string, int]
 
 func shared(r memo.Remote, db map[string]int) config {
-	return config{Capacity: 10, TTL: time.Minute, Remote: r, Codec: memo.Codec[string, int]{
+	return config{Capacity: 10, TTL: time.Minute, Distributed: &memo.DistributedConfig[string, int]{Remote: r, Codec: memo.Codec[string, int]{
 		Key:    func(k string) string { return k },
 		Encode: func(v int) ([]byte, error) { return []byte(strconv.Itoa(v)), nil },
 		Decode: func(b []byte) (int, error) { return strconv.Atoi(string(b)) },
-	}, Loader: func(_ context.Context, keys []string) (map[string]int, error) {
+	}}, Loader: func(_ context.Context, keys []string) (map[string]int, error) {
 		out := map[string]int{}
 		for _, k := range keys {
 			if v, ok := db[k]; ok {
@@ -50,12 +50,12 @@ func TestReplicas(t *testing.T) {
 	db := map[string]int{"a": 1, "b": 2}
 	cfg := shared(new(memotest.Remote), db)
 	cfg.CacheMissing = true
-	cfg.InvalidateRedelay = -1 // This test counts only the initial notification.
-	cfg.Broadcaster = bus.NewBroadcaster()
+	cfg.Distributed.InvalidateRedelay = -1 // This test counts only the initial notification.
+	cfg.Distributed.Broadcaster = bus.NewBroadcaster()
 	a := replica(t, cfg)
 	a.GetMany(ctx, []string{"a", "missing"})
 	peer := bus.NewBroadcaster()
-	cfg.Broadcaster = peer
+	cfg.Distributed.Broadcaster = peer
 	load := cfg.Loader
 	cfg.Loader = func(ctx context.Context, keys []string) (map[string]int, error) {
 		if !slices.Equal(keys, []string{"b"}) && !slices.Equal(keys, []string{"a"}) {
@@ -81,7 +81,7 @@ func TestReplicas(t *testing.T) {
 	}
 	cfg.CacheMissing = false
 	cfg.Loader = load
-	cfg.Broadcaster = nil
+	cfg.Distributed.Broadcaster = nil
 	db["missing"] = 9
 	if v, _, _ := replica(t, cfg).Get(ctx, "missing"); v != 9 {
 		t.Fatal(v)
@@ -103,7 +103,7 @@ func TestInvalidateRedelay(t *testing.T) {
 				ctx := t.Context()
 				r := new(memotest.Remote)
 				cfg := shared(r, nil)
-				cfg.RemoteTimeout, cfg.InvalidateRedelay = tc.timeout, tc.delay
+				cfg.Distributed.Timeout, cfg.Distributed.InvalidateRedelay = tc.timeout, tc.delay
 				c := replica(t, cfg)
 				if err := c.Invalidate(ctx, "k"); err != nil {
 					t.Fatal(err)
@@ -138,7 +138,7 @@ func TestBroadcastOnlyInvalidatesOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var bus memotest.Bus
 		cfg := shared(nil, nil)
-		cfg.Broadcaster = bus.NewBroadcaster()
+		cfg.Distributed.Broadcaster = bus.NewBroadcaster()
 		c := replica(t, cfg)
 		if err := c.Invalidate(t.Context(), "k"); err != nil {
 			t.Fatal(err)
@@ -157,7 +157,7 @@ func TestInvalidateDuringLoad(t *testing.T) {
 	other := bus.NewBroadcaster()
 	r := new(memotest.Remote)
 	cfg := shared(r, nil)
-	cfg.Broadcaster = bus.NewBroadcaster()
+	cfg.Distributed.Broadcaster = bus.NewBroadcaster()
 	cfg.Loader = func(ctx context.Context, keys []string) (map[string]int, error) {
 		other.Publish(ctx, keys)
 		return map[string]int{"k": 1}, nil
@@ -190,11 +190,11 @@ func (broken) Subscribe(func([]string), func()) (func() error, error) {
 func TestRemoteFailure(t *testing.T) {
 	for _, gate := range []chan struct{}{nil, make(chan struct{})} {
 		cfg := shared(broken{gate}, map[string]int{"k": 1})
-		cfg.Broadcaster = broken{}
-		cfg.RemoteTimeout = 10 * time.Millisecond
-		cfg.InvalidateRedelay = -1 // Count only synchronous failures.
+		cfg.Distributed.Broadcaster = broken{}
+		cfg.Distributed.Timeout = 10 * time.Millisecond
+		cfg.Distributed.InvalidateRedelay = -1 // Count only synchronous failures.
 		var ops []string
-		cfg.OnRemoteError = func(op string, _ []string, err error) {
+		cfg.Distributed.OnError = func(op string, _ []string, err error) {
 			ops = append(ops, op)
 			if gate != nil && op == "get" && !errors.Is(err, context.DeadlineExceeded) {
 				t.Error(err)
@@ -221,9 +221,9 @@ func TestBadSharedValue(t *testing.T) {
 	r := new(memotest.Remote)
 	r.Set(t.Context(), []memo.RemoteEntry{{Key: "k", Value: []byte("bad")}}, 0)
 	cfg := shared(r, map[string]int{"k": 7})
-	cfg.Codec.Encode = func(int) ([]byte, error) { return nil, offline }
+	cfg.Distributed.Codec.Encode = func(int) ([]byte, error) { return nil, offline }
 	var ops []string
-	cfg.OnRemoteError = func(op string, keys []string, err error) { ops = append(ops, op) }
+	cfg.Distributed.OnError = func(op string, keys []string, err error) { ops = append(ops, op) }
 	c := replica(t, cfg)
 	v, _, err := c.Get(t.Context(), "k")
 	got, _ := r.Get(t.Context(), []string{"k"})
@@ -232,10 +232,35 @@ func TestBadSharedValue(t *testing.T) {
 	}
 }
 func TestDistributedValidation(t *testing.T) {
-	for _, cfg := range []config{{Capacity: 1, Remote: broken{}}, {Capacity: 1, Broadcaster: broken{}}, {Capacity: 1, TTL: time.Minute, RemoteTTL: time.Second}, {Capacity: 1, RemoteTimeout: -1}} {
-		if _, err := memo.New(cfg); err == nil {
-			t.Fatal("accepted invalid config")
+	type dist = memo.DistributedConfig[string, int]
+	key := memo.Codec[string, int]{Key: func(k string) string { return k }}
+	for name, d := range map[string]*dist{
+		"remote without loader or codec": {Remote: broken{}},
+		"broadcaster without key codec":  {Broadcaster: broken{}},
+		"neither remote nor broadcaster": {Codec: key},
+		"remote TTL below TTL":           {Broadcaster: broken{}, Codec: key, RemoteTTL: time.Second},
+		"negative timeout":               {Broadcaster: broken{}, Codec: key, Timeout: -1},
+	} {
+		if _, err := memo.New(config{Capacity: 1, TTL: time.Minute, Distributed: d}); err == nil {
+			t.Errorf("%s: accepted invalid config", name)
 		}
+	}
+}
+
+func TestDistributedConfigIsCopied(t *testing.T) {
+	// New keeps its own copy: changing the caller's struct afterwards, or
+	// creating another cache from it, does not affect the first cache.
+	cfg := shared(new(memotest.Remote), map[string]int{"k": 1})
+	var ops []string
+	cfg.Distributed.OnError = func(op string, _ []string, _ error) { ops = append(ops, op) }
+	c := replica(t, cfg)
+	cfg.Distributed.Remote = broken{}
+	cfg.Distributed.OnError = nil
+	if v, ok, err := c.Get(t.Context(), "k"); v != 1 || !ok || err != nil || len(ops) != 0 {
+		t.Fatalf("Get = %v, %v, %v with remote errors %v", v, ok, err, ops)
+	}
+	if c.Stats().RemoteErrors != 0 {
+		t.Fatalf("remote errors = %d", c.Stats().RemoteErrors)
 	}
 }
 
@@ -247,7 +272,7 @@ func (p *panicking) Delete(context.Context, []string) error                     
 
 func TestAdapterPanics(t *testing.T) {
 	cfg := shared(new(panicking), map[string]int{"k": 7})
-	cfg.InvalidateRedelay = -1 // Count only synchronous failures.
+	cfg.Distributed.InvalidateRedelay = -1 // Count only synchronous failures.
 	c := replica(t, cfg)
 	if v, _, err := c.Get(t.Context(), "k"); err != nil || v != 7 {
 		t.Fatal(v, err)
@@ -255,7 +280,7 @@ func TestAdapterPanics(t *testing.T) {
 	if c.Invalidate(t.Context(), "k") == nil || c.Stats().RemoteErrors != 3 {
 		t.Fatal(c.Stats())
 	}
-	cfg.Codec.Key = func(string) string { panic("key") }
+	cfg.Distributed.Codec.Key = func(string) string { panic("key") }
 	c = replica(t, cfg)
 	c.Set("k", 1)
 	if v, _, _ := c.Get(t.Context(), "k"); v != 7 || c.Invalidate(t.Context(), "k") == nil {
@@ -264,8 +289,8 @@ func TestAdapterPanics(t *testing.T) {
 	r := new(memotest.Remote)
 	r.Set(t.Context(), []memo.RemoteEntry{{Key: "k"}}, 0)
 	cfg = shared(r, map[string]int{"k": 7})
-	cfg.Codec.Encode = func(int) ([]byte, error) { panic("encode") }
-	cfg.Codec.Decode = func([]byte) (int, error) { panic("decode") }
+	cfg.Distributed.Codec.Encode = func(int) ([]byte, error) { panic("encode") }
+	cfg.Distributed.Codec.Decode = func([]byte) (int, error) { panic("decode") }
 	c = replica(t, cfg)
 	if v, _, _ := c.Get(t.Context(), "k"); v != 7 || c.Stats().RemoteErrors != 2 {
 		t.Fatal(v, c.Stats())
@@ -275,10 +300,10 @@ func TestAdapterPanics(t *testing.T) {
 func TestReverseIndexOnEviction(t *testing.T) {
 	var bus memotest.Bus
 	cfg := shared(nil, nil)
-	cfg.Broadcaster = bus.NewBroadcaster()
+	cfg.Distributed.Broadcaster = bus.NewBroadcaster()
 	cfg.Capacity = 2
 	count := 0
-	cfg.Codec.Key = func(k string) string { count++; return k }
+	cfg.Distributed.Codec.Key = func(k string) string { count++; return k }
 	c := replica(t, cfg)
 	for i := range 1000 {
 		c.Set(strconv.Itoa(i), 1)
@@ -295,7 +320,7 @@ func BenchmarkReceive100K(b *testing.B) {
 	var bus memotest.Bus
 	cfg := shared(nil, nil)
 	cfg.Capacity = 100000
-	cfg.Broadcaster = bus.NewBroadcaster()
+	cfg.Distributed.Broadcaster = bus.NewBroadcaster()
 	c, _ := memo.New(cfg)
 	defer c.Close()
 	for i := range cfg.Capacity {

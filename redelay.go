@@ -94,9 +94,9 @@ func (c *Cache[K, V]) cleanLateWrites() {
 	for c.loading.Err() == nil {
 		due, notify, wait := r.next()
 		if len(due) > 0 {
-			c.send(c.loading, "delete", due, c.cfg.Remote.Delete)
+			c.send(c.loading, "delete", due, c.dist.Remote.Delete)
 			c.evictNames(due)
-			if b := c.cfg.Broadcaster; b != nil && len(notify) > 0 && c.send(c.loading, "publish", notify, b.Publish) == nil {
+			if b := c.dist.Broadcaster; b != nil && len(notify) > 0 && c.send(c.loading, "publish", notify, b.Publish) == nil {
 				c.sent.Add(uint64(len(notify)))
 			}
 			continue

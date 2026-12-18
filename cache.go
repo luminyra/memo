@@ -26,7 +26,8 @@ type Loader[K comparable, V any] func(ctx context.Context, keys []K) (map[K]V, e
 
 // Config configures a Cache. Only Capacity, or MaxCost with a Weigher, is
 // required; the zero value of every other field disables the feature it
-// controls.
+// controls. The fields directly in Config configure the local cache and its
+// Loader; Distributed shares the cache with other processes.
 type Config[K comparable, V any] struct {
 	// Capacity is the maximum number of entries. It must be positive, except
 	// with a MaxCost, where zero means no limit on the number of entries.
@@ -112,30 +113,63 @@ type Config[K comparable, V any] struct {
 	// runtime.GOMAXPROCS(0), when profiling shows contention.
 	Shards int
 
-	// Codec.Key is required for either distributed feature.
-	Codec  Codec[K, V]
+	// Distributed shares the cache with other processes through a Remote
+	// second level, a Broadcaster of invalidations, or both. Nil keeps the
+	// cache local to the process.
+	Distributed *DistributedConfig[K, V]
+}
+
+// DistributedConfig configures how a Cache is shared with other processes,
+// in [Config.Distributed]. It needs a Remote, a Broadcaster or both, and
+// Codec.Key.
+type DistributedConfig[K comparable, V any] struct {
+	// Codec converts keys and values to their shared representation.
+	// Codec.Key is always required; Remote also requires Encode and Decode.
+	Codec Codec[K, V]
+
+	// Remote is the shared second level, read on a local miss before the
+	// Loader and written with what it loads. It requires Config.Loader.
 	Remote Remote
-	// RemoteTTL defaults to TTL. RemoteTimeout defaults to 100ms per operation.
-	RemoteTTL, RemoteTimeout time.Duration
-	// InvalidateRedelay schedules a second delete and notification when Remote
-	// is configured. Zero uses twice RemoteTimeout (200ms by default).
-	// A positive value sets the delay. A negative value disables cleanup.
+
+	// RemoteTTL is the lifetime of entries written to Remote. It defaults to
+	// Config.TTL and must cover it.
+	RemoteTTL time.Duration
+
+	// Broadcaster delivers invalidations between processes, so that
+	// [Cache.Invalidate] evicts the keys from their local caches too.
+	Broadcaster Broadcaster
+
+	// Timeout bounds each Remote and Broadcaster operation. The default is
+	// 100ms.
+	Timeout time.Duration
+
+	// InvalidateRedelay schedules a second delete and notification after
+	// [Cache.Invalidate] when Remote is set. Zero uses twice Timeout (200ms
+	// by default). A positive value sets the delay. A negative value
+	// disables the second pass.
 	InvalidateRedelay time.Duration
-	Broadcaster       Broadcaster
-	// OnRemoteError reports get, set, delete and publish failures.
-	OnRemoteError func(op string, keys []string, err error)
+
+	// OnError reports Remote and Broadcaster failures by operation: "get",
+	// "set", "delete" or "publish". It must be safe for concurrent use and
+	// return promptly.
+	OnError func(op string, keys []string, err error)
 }
 
 func (cfg Config[K, V]) validate() error {
 	var errs []error
-	if (cfg.Remote != nil || cfg.Broadcaster != nil) && cfg.Codec.Key == nil {
-		errs = append(errs, errors.New("distributed caching requires Codec.Key"))
-	}
-	if cfg.Remote != nil && (cfg.Loader == nil || cfg.Codec.Encode == nil || cfg.Codec.Decode == nil) {
-		errs = append(errs, errors.New("remote requires Loader, Codec.Encode and Codec.Decode"))
-	}
-	if cfg.RemoteTimeout < 0 || cfg.RemoteTTL < 0 || cfg.RemoteTTL != 0 && (cfg.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
-		errs = append(errs, errors.New("remote timeout must be nonnegative and remote TTL must cover local TTL"))
+	if d := cfg.Distributed; d != nil {
+		if d.Remote == nil && d.Broadcaster == nil {
+			errs = append(errs, errors.New("distributed caching requires Remote or Broadcaster"))
+		}
+		if d.Codec.Key == nil {
+			errs = append(errs, errors.New("distributed caching requires Codec.Key"))
+		}
+		if d.Remote != nil && (cfg.Loader == nil || d.Codec.Encode == nil || d.Codec.Decode == nil) {
+			errs = append(errs, errors.New("remote requires Loader, Codec.Encode and Codec.Decode"))
+		}
+		if d.Timeout < 0 || d.RemoteTTL < 0 || d.RemoteTTL != 0 && (d.RemoteTTL < cfg.TTL || cfg.TTL == 0) {
+			errs = append(errs, errors.New("distributed timeout must be nonnegative and remote TTL must cover local TTL"))
+		}
 	}
 	if !cfg.Policy.isValid() {
 		errs = append(errs, fmt.Errorf("unknown policy %d", int(cfg.Policy)))
@@ -225,7 +259,8 @@ var ErrClosed = errors.New("memo: cache closed")
 // Loader call.
 type Cache[K comparable, V any] struct {
 	cfg    Config[K, V]
-	epoch  time.Time // expiration times are monotonic offsets from epoch
+	dist   DistributedConfig[K, V] // the zero value for a local cache
+	epoch  time.Time               // expiration times are monotonic offsets from epoch
 	seed   maphash.Seed
 	shards []shard[K, V]
 	loads  *conc.Semaphore // nil without Config.MaxConcurrentLoads
@@ -258,21 +293,26 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	if cfg.RemoteTimeout == 0 {
-		cfg.RemoteTimeout = 100 * time.Millisecond
+	var dist DistributedConfig[K, V]
+	if cfg.Distributed != nil {
+		dist = *cfg.Distributed
+		cfg.Distributed = &dist // the caller's struct stays untouched
 	}
-	if cfg.Remote != nil && cfg.InvalidateRedelay == 0 {
-		if cfg.RemoteTimeout > math.MaxInt64/2 {
-			cfg.InvalidateRedelay = math.MaxInt64
+	if dist.Timeout == 0 {
+		dist.Timeout = 100 * time.Millisecond
+	}
+	if dist.Remote != nil && dist.InvalidateRedelay == 0 {
+		if dist.Timeout > math.MaxInt64/2 {
+			dist.InvalidateRedelay = math.MaxInt64
 		} else {
-			cfg.InvalidateRedelay = 2 * cfg.RemoteTimeout
+			dist.InvalidateRedelay = 2 * dist.Timeout
 		}
 	}
-	if cfg.RemoteTTL == 0 {
-		cfg.RemoteTTL = cfg.TTL
+	if dist.RemoteTTL == 0 {
+		dist.RemoteTTL = cfg.TTL
 	}
-	if v, ok := cfg.Remote.(interface{ ValidateTTL(time.Duration) error }); ok {
-		if _, err := guarded(func() (bool, error) { return true, v.ValidateTTL(cfg.RemoteTTL) }); err != nil {
+	if v, ok := dist.Remote.(interface{ ValidateTTL(time.Duration) error }); ok {
+		if _, err := guarded(func() (bool, error) { return true, v.ValidateTTL(dist.RemoteTTL) }); err != nil {
 			return nil, err
 		}
 	}
@@ -282,8 +322,8 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 		perShard = math.MaxInt // bounded by MaxCost alone
 	}
 	costPerShard := cfg.MaxCost/int64(n) + min(cfg.MaxCost%int64(n), 1) // rounded up
-	c := &Cache[K, V]{cfg: cfg, epoch: time.Now(), seed: maphash.MakeSeed(), shards: make([]shard[K, V], n)}
-	if cfg.Remote != nil || cfg.Broadcaster != nil {
+	c := &Cache[K, V]{cfg: cfg, dist: dist, epoch: time.Now(), seed: maphash.MakeSeed(), shards: make([]shard[K, V], n)}
+	if dist.Remote != nil || dist.Broadcaster != nil {
 		c.reverse = &reverseIndex[K]{keys: make(map[string]K)}
 	}
 	for i := range c.shards {
@@ -301,12 +341,12 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	}
 	base, closeFn := context.WithCancelCause(context.Background())
 	c.loading, c.close = context.WithValue(base, loadingKey{}, c), closeFn
-	if cfg.Remote != nil && cfg.InvalidateRedelay > 0 {
-		c.cleanup = newRedelays(cfg.InvalidateRedelay)
+	if dist.Remote != nil && dist.InvalidateRedelay > 0 {
+		c.cleanup = newRedelays(dist.InvalidateRedelay)
 		go c.cleanLateWrites()
 	}
-	if cfg.Broadcaster != nil {
-		stop, err := guarded(func() (func() error, error) { return cfg.Broadcaster.Subscribe(c.receive, c.Purge) })
+	if dist.Broadcaster != nil {
+		stop, err := guarded(func() (func() error, error) { return dist.Broadcaster.Subscribe(c.receive, c.Purge) })
 		if err != nil {
 			closeFn(err)
 			return nil, fmt.Errorf("memo: subscribe: %w", err)
@@ -657,7 +697,7 @@ func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
 		c.finishLoad(keys, calls, nil, context.Cause(c.loading), nil)
 		return
 	}
-	if c.cfg.Remote != nil {
+	if c.dist.Remote != nil {
 		keys, calls = c.readRemote(keys, calls)
 		if len(keys) == 0 {
 			return
@@ -681,7 +721,7 @@ func (c *Cache[K, V]) load(keys []K, calls []*call[V]) {
 			c.loadFailures.Add(1)
 		} else {
 			c.loadSuccesses.Add(1)
-			if c.cfg.Remote != nil {
+			if c.dist.Remote != nil {
 				c.writeRemote(keys, calls, values)
 			}
 		}
@@ -770,24 +810,42 @@ func (c *Cache[K, V]) Has(key K) bool {
 	return ok
 }
 
-// All returns an iterator over a snapshot of the fresh entries, in
-// unspecified order. Like Peek, it does not update the eviction order.
+// All returns an iterator over the fresh entries, in unspecified order.
+// Like Peek, it does not update the eviction order, and it skips keys cached
+// as missing.
+//
+// All visits the shards one at a time: when iteration reaches a shard, it
+// copies that shard's fresh entries under the shard's lock, releases the
+// lock and yields the copies. Each shard is therefore seen as it was at one
+// moment, but different shards at different moments, so the entries
+// yielded are not a snapshot of the whole cache. A change to a shard that
+// has been copied is not seen; a change to one that has not, is. Every key
+// is yielded at most once. No lock is held while the loop body runs, so it
+// may read and write the cache. Memory use is bounded by the largest shard
+// rather than the whole cache. Each range over the iterator starts afresh.
 func (c *Cache[K, V]) All() iter.Seq2[K, V] {
-	snapshot := make(map[K]V)
-	for i := range c.shards {
-		sh := &c.shards[i]
-		sh.mu.Lock()
-		for _, j := range sh.store.index {
-			if n := &sh.store.nodes[j]; !n.isMissing && !c.isExpired(n) {
-				snapshot[n.key] = n.value
-			}
-		}
-		sh.mu.Unlock()
-	}
 	return func(yield func(K, V) bool) {
-		for k, v := range snapshot {
-			if !yield(k, v) {
-				return
+		type entry struct {
+			key   K
+			value V
+		}
+		var batch []entry
+		defer func() { clear(batch) }() // drop references to yielded values
+		for i := range c.shards {
+			sh := &c.shards[i]
+			clear(batch)
+			batch = batch[:0]
+			sh.mu.Lock()
+			for _, j := range sh.store.index {
+				if n := &sh.store.nodes[j]; !n.isMissing && !c.isExpired(n) {
+					batch = append(batch, entry{n.key, n.value})
+				}
+			}
+			sh.mu.Unlock()
+			for _, e := range batch {
+				if !yield(e.key, e.value) {
+					return
+				}
 			}
 		}
 	}

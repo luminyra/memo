@@ -85,26 +85,26 @@ func (c *Cache[K, V]) report(op string, keys []string, err error) error {
 	case "publish":
 		c.byOp[3].Add(1)
 	}
-	if fn := c.cfg.OnRemoteError; fn != nil {
+	if fn := c.dist.OnError; fn != nil {
 		fn(op, keys, err)
 	}
 	return fmt.Errorf("memo: %s: %w", op, err)
 }
 
 func (c *Cache[K, V]) send(ctx context.Context, op string, keys []string, fn func(context.Context, []string) error) error {
-	_, err := bounded(ctx, c.cfg.RemoteTimeout, func(ctx context.Context) (bool, error) { return true, fn(ctx, keys) })
+	_, err := bounded(ctx, c.dist.Timeout, func(ctx context.Context) (bool, error) { return true, fn(ctx, keys) })
 	return c.report(op, keys, err)
 }
 
 // Invalidate evicts locally, deletes shared entries and then notifies peers.
 // Call after the source transaction commits. Both remote steps are attempted.
 // With Remote, a second pass runs in the background by default. Its errors
-// go to OnRemoteError. Set InvalidateRedelay below zero to skip it.
+// go to DistributedConfig.OnError. Set DistributedConfig.InvalidateRedelay below zero to skip it.
 func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
 	for _, k := range keys {
 		c.remove(k, true)
 	}
-	if len(keys) == 0 || c.cfg.Remote == nil && c.cfg.Broadcaster == nil {
+	if len(keys) == 0 || c.dist.Remote == nil && c.dist.Broadcaster == nil {
 		return nil
 	}
 	names := make([]string, 0, len(keys))
@@ -121,7 +121,7 @@ func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
 		return keyErr
 	}
 	var del, pub error
-	if r := c.cfg.Remote; r != nil {
+	if r := c.dist.Remote; r != nil {
 		del = c.send(ctx, "delete", names, r.Delete)
 		if c.cleanup != nil {
 			c.cleanup.add(names, repeat)
@@ -131,7 +131,7 @@ func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
 			c.remove(k, true)
 		}
 	}
-	if b := c.cfg.Broadcaster; b != nil {
+	if b := c.dist.Broadcaster; b != nil {
 		pub = c.send(ctx, "publish", names, b.Publish)
 		if pub == nil {
 			c.sent.Add(uint64(len(names)))
@@ -155,7 +155,7 @@ func (c *Cache[K, V]) keyName(k K, op string) keyName {
 	if c.reverse == nil {
 		return keyName{}
 	}
-	n, err := guarded(func() (string, error) { return c.cfg.Codec.Key(k), nil })
+	n, err := guarded(func() (string, error) { return c.dist.Codec.Key(k), nil })
 	return keyName{n, c.report(op, nil, err)}
 }
 
@@ -215,7 +215,7 @@ func (c *Cache[K, V]) readRemote(keys []K, calls []*call[V]) ([]K, []*call[V]) {
 		return keys, calls
 	}
 	start := c.now()
-	entries, err := bounded(c.loading, c.cfg.RemoteTimeout, func(ctx context.Context) (map[string]RemoteEntry, error) { return c.cfg.Remote.Get(ctx, names) })
+	entries, err := bounded(c.loading, c.dist.Timeout, func(ctx context.Context) (map[string]RemoteEntry, error) { return c.dist.Remote.Get(ctx, names) })
 	if err != nil {
 		c.report("get", names, err)
 		c.remoteMisses.Add(uint64(len(keys)))
@@ -234,7 +234,7 @@ func (c *Cache[K, V]) readRemote(keys []K, calls []*call[V]) ([]K, []*call[V]) {
 			ok = cl.remoteExpiry > c.now()
 		}
 		if ok && !e.Missing {
-			v, err := guarded(func() (V, error) { return c.cfg.Codec.Decode(e.Value) })
+			v, err := guarded(func() (V, error) { return c.dist.Codec.Decode(e.Value) })
 			if err != nil {
 				c.report("get", []string{n}, err)
 				bad = append(bad, n)
@@ -254,7 +254,7 @@ func (c *Cache[K, V]) readRemote(keys []K, calls []*call[V]) ([]K, []*call[V]) {
 	}
 	c.remoteMisses.Add(uint64(len(misses)))
 	if len(bad) > 0 {
-		c.send(c.loading, "delete", bad, c.cfg.Remote.Delete)
+		c.send(c.loading, "delete", bad, c.dist.Remote.Delete)
 	}
 	return misses, pending
 }
@@ -270,7 +270,7 @@ func (c *Cache[K, V]) writeRemote(keys []K, calls []*call[V], values map[K]V) {
 		}
 		e := RemoteEntry{Key: calls[i].name, Missing: !ok}
 		if ok {
-			data, err := guarded(func() ([]byte, error) { return c.cfg.Codec.Encode(v) })
+			data, err := guarded(func() ([]byte, error) { return c.dist.Codec.Encode(v) })
 			if err != nil {
 				c.report("set", []string{e.Key}, err)
 				continue
@@ -298,7 +298,7 @@ func (c *Cache[K, V]) writeRemote(keys []K, calls []*call[V], values map[K]V) {
 		c.cleanup.add(names, watch)
 	}
 	c.send(c.loading, "set", names, func(ctx context.Context, _ []string) error {
-		return c.cfg.Remote.Set(ctx, live, c.cfg.RemoteTTL)
+		return c.dist.Remote.Set(ctx, live, c.dist.RemoteTTL)
 	})
 	if c.cleanup != nil {
 		c.cleanup.add(names, watch)
@@ -314,7 +314,7 @@ func (c *Cache[K, V]) writeRemote(keys []K, calls []*call[V], values map[K]V) {
 		}
 	}
 	if len(stale) > 0 {
-		c.send(c.loading, "delete", stale, c.cfg.Remote.Delete)
+		c.send(c.loading, "delete", stale, c.dist.Remote.Delete)
 	}
 }
 

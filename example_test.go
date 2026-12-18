@@ -211,12 +211,15 @@ func ExampleCache_Invalidate() {
 	source := "Alice"
 	replica := func() *memo.Cache[string, string] {
 		c, err := memo.New(memo.Config[string, string]{
-			Capacity: 100, TTL: time.Minute, Remote: &remote,
-			Broadcaster: bus.NewBroadcaster(),
-			Codec: memo.Codec[string, string]{
-				Key:    func(k string) string { return k },
-				Encode: func(v string) ([]byte, error) { return []byte(v), nil },
-				Decode: func(b []byte) (string, error) { return string(b), nil },
+			Capacity: 100, TTL: time.Minute,
+			Distributed: &memo.DistributedConfig[string, string]{
+				Remote:      &remote,
+				Broadcaster: bus.NewBroadcaster(),
+				Codec: memo.Codec[string, string]{
+					Key:    func(k string) string { return k },
+					Encode: func(v string) ([]byte, error) { return []byte(v), nil },
+					Decode: func(b []byte) (string, error) { return string(b), nil },
+				},
 			},
 			Loader: func(context.Context, []string) (map[string]string, error) {
 				return map[string]string{"customer": source}, nil
