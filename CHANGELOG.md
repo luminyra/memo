@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.1, nats 0.3.0, redis 0.3.0] - 2026-12-18
+
+Released as `v0.9.1`, `nats/v0.3.0`, `redis/v0.3.0`.
+
 ### Changed
 
 - A panic in a `Remote`, `Broadcaster` or `Codec` function is now reported as a `*conc.Panic` from `github.com/luminyra/conc` v0.5.0, which keeps the panic value and stack and unwraps a panicked error. Its text changes from `memo: adapter panic: <value>` to `conc: task panicked: <value>` followed by the stack. `DistributedConfig.OnError` receives it as is, and the errors returned by `New`, `Invalidate` and `Close` wrap it, as in `memo: delete: conc: task panicked: ...`. Use `errors.AsType[*conc.Panic]` to recognize it.
