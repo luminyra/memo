@@ -3,7 +3,7 @@ module github.com/luminyra/memo/redis
 go 1.27
 
 require (
-	github.com/luminyra/memo v0.7.0
+	github.com/luminyra/memo v0.9.0
 	github.com/redis/go-redis/v9 v9.24.1
 )
 

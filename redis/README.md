@@ -8,7 +8,7 @@ Delivery is asynchronous. Keep finite TTLs to recover from message loss. Close c
 
 ## Two replicas
 
-Run with a clean local Redis server. The atomic value stands in for a committed database row. With `Remote`, memo schedules a second delete and broadcast after twice `RemoteTimeout` (200 ms by default). Set `InvalidateRedelay` to a positive duration to change the delay or a negative duration to disable the second pass.
+Run with a clean local Redis server. The atomic value stands in for a committed database row. With `Remote` in `Config.Distributed`, memo schedules a second delete and broadcast after twice `DistributedConfig.Timeout` (200 ms by default). Set `DistributedConfig.InvalidateRedelay` to a positive duration to change the delay or a negative duration to disable the second pass.
 
 ```go
 package main
@@ -42,11 +42,14 @@ func main() {
 		bus, err := backend.NewBroadcaster(client, backend.BroadcasterConfig{Name: "customers"})
 		check(err)
 		c, err := memo.New(memo.Config[string, string]{
-			Capacity: 100, TTL: time.Minute, Remote: shared, Broadcaster: bus,
-			Codec: memo.Codec[string, string]{
-				Key:    func(k string) string { return k },
-				Encode: func(v string) ([]byte, error) { return []byte(v), nil },
-				Decode: func(b []byte) (string, error) { return string(b), nil },
+			Capacity: 100, TTL: time.Minute,
+			Distributed: &memo.DistributedConfig[string, string]{
+				Remote: shared, Broadcaster: bus,
+				Codec: memo.Codec[string, string]{
+					Key:    func(k string) string { return k },
+					Encode: func(v string) ([]byte, error) { return []byte(v), nil },
+					Decode: func(b []byte) (string, error) { return string(b), nil },
+				},
 			},
 			Loader: func(context.Context, []string) (map[string]string, error) {
 				return map[string]string{"1": source.Load().(string)}, nil

@@ -312,7 +312,7 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 		dist.RemoteTTL = cfg.TTL
 	}
 	if v, ok := dist.Remote.(interface{ ValidateTTL(time.Duration) error }); ok {
-		if _, err := guarded(func() (bool, error) { return true, v.ValidateTTL(dist.RemoteTTL) }); err != nil {
+		if err := conc.Protect(func() error { return v.ValidateTTL(dist.RemoteTTL) }); err != nil {
 			return nil, err
 		}
 	}
@@ -346,12 +346,13 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 		go c.cleanLateWrites()
 	}
 	if dist.Broadcaster != nil {
-		stop, err := guarded(func() (func() error, error) { return dist.Broadcaster.Subscribe(c.receive, c.Purge) })
+		var stop func() error
+		err := conc.Protect(func() (err error) { stop, err = dist.Broadcaster.Subscribe(c.receive, c.Purge); return err })
 		if err != nil {
 			closeFn(err)
 			return nil, fmt.Errorf("memo: subscribe: %w", err)
 		}
-		c.stop = sync.OnceValue(func() error { _, err := guarded(func() (bool, error) { return true, stop() }); return err })
+		c.stop = sync.OnceValue(func() error { return conc.Protect(func() error { return stop() }) })
 	}
 	return c, nil
 }

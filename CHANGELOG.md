@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A panic in a `Remote`, `Broadcaster` or `Codec` function is now reported as a `*conc.Panic` from `github.com/luminyra/conc` v0.5.0, which keeps the panic value and stack and unwraps a panicked error. Its text changes from `memo: adapter panic: <value>` to `conc: task panicked: <value>` followed by the stack. `DistributedConfig.OnError` receives it as is, and the errors returned by `New`, `Invalidate` and `Close` wrap it, as in `memo: delete: conc: task panicked: ...`. Use `errors.AsType[*conc.Panic]` to recognize it.
+- A `Remote` call or `Broadcaster.Publish` that calls `runtime.Goexit` now fails at once with `conc.ErrGoexit` instead of after `DistributedConfig.Timeout`.
+
+### nats, redis
+
+- Require memo v0.9.0 and configure shared caches with `Config.Distributed: &memo.DistributedConfig[K, V]{...}` in the README examples and integration tests; `RemoteTimeout` is now `DistributedConfig.Timeout` and `OnRemoteError` is `DistributedConfig.OnError`.
+
 ## [0.9.0] - 2026-12-18
 
 Released as `v0.9.0`.

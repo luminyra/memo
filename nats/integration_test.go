@@ -79,8 +79,9 @@ func TestIntegration(t *testing.T) {
 	var source atomic.Int32
 	source.Store(1)
 	replica := func(bus memo.Broadcaster) *memo.Cache[string, byte] {
-		c, err := memo.New(memo.Config[string, byte]{Capacity: 10, Remote: remote, Broadcaster: bus, TTL: time.Minute, Codec: memo.Codec[string, byte]{
-			Key: func(k string) string { return k }, Encode: func(v byte) ([]byte, error) { return []byte{v}, nil }, Decode: func(b []byte) (byte, error) { return b[0], nil }},
+		c, err := memo.New(memo.Config[string, byte]{Capacity: 10, TTL: time.Minute,
+			Distributed: &memo.DistributedConfig[string, byte]{Remote: remote, Broadcaster: bus, Codec: memo.Codec[string, byte]{
+				Key: func(k string) string { return k }, Encode: func(v byte) ([]byte, error) { return []byte{v}, nil }, Decode: func(b []byte) (byte, error) { return b[0], nil }}},
 			Loader: func(context.Context, []string) (map[string]byte, error) {
 				return map[string]byte{"k": byte(source.Load())}, nil
 			}})

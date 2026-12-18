@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/luminyra/conc v0.4.0
-	github.com/luminyra/memo v0.7.0
+	github.com/luminyra/memo v0.9.0
 	github.com/nats-io/nats.go v1.56.0
 )
 

@@ -3,13 +3,16 @@ package memo_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/luminyra/conc"
 	"github.com/luminyra/memo"
 	"github.com/luminyra/memo/memotest"
 )
@@ -273,6 +276,12 @@ func (p *panicking) Delete(context.Context, []string) error                     
 func TestAdapterPanics(t *testing.T) {
 	cfg := shared(new(panicking), map[string]int{"k": 7})
 	cfg.Distributed.InvalidateRedelay = -1 // Count only synchronous failures.
+	var panics []string
+	cfg.Distributed.OnError = func(op string, _ []string, err error) {
+		if p, ok := errors.AsType[*conc.Panic](err); ok && strings.HasPrefix(err.Error(), "conc: task panicked: "+op) {
+			panics = append(panics, fmt.Sprint(p.Value))
+		}
+	}
 	c := replica(t, cfg)
 	if v, _, err := c.Get(t.Context(), "k"); err != nil || v != 7 {
 		t.Fatal(v, err)
@@ -280,6 +289,10 @@ func TestAdapterPanics(t *testing.T) {
 	if c.Invalidate(t.Context(), "k") == nil || c.Stats().RemoteErrors != 3 {
 		t.Fatal(c.Stats())
 	}
+	if !slices.Equal(panics, []string{"get", "set", "delete"}) {
+		t.Fatalf("OnError saw panics %v, want *conc.Panic for get, set, delete", panics)
+	}
+	cfg.Distributed.OnError = nil
 	cfg.Distributed.Codec.Key = func(string) string { panic("key") }
 	c = replica(t, cfg)
 	c.Set("k", 1)

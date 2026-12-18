@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/luminyra/conc"
 )
 
 // Codec converts keys and values to their shared representation.
@@ -40,36 +42,6 @@ type Broadcaster interface {
 	Subscribe(fn func([]string), reset func()) (stop func() error, err error)
 }
 
-// guarded confines a failing adapter or codec to the shared tier.
-func guarded[T any](fn func() (T, error)) (v T, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("memo: adapter panic: %v", p)
-		}
-	}()
-	return fn()
-}
-
-// Bound even clients that ignore cancellation. A late result belongs only
-// to this invocation, never to a subsequent load.
-func bounded[T any](parent context.Context, timeout time.Duration, f func(context.Context) (T, error)) (T, error) {
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-	type result struct {
-		v   T
-		err error
-	}
-	ch := make(chan result, 1)
-	go func() { v, err := guarded(func() (T, error) { return f(ctx) }); ch <- result{v, err} }()
-	select {
-	case r := <-ch:
-		return r.v, r.err
-	case <-ctx.Done():
-		var zero T
-		return zero, context.Cause(ctx)
-	}
-}
-
 func (c *Cache[K, V]) report(op string, keys []string, err error) error {
 	if err == nil {
 		return nil
@@ -92,7 +64,7 @@ func (c *Cache[K, V]) report(op string, keys []string, err error) error {
 }
 
 func (c *Cache[K, V]) send(ctx context.Context, op string, keys []string, fn func(context.Context, []string) error) error {
-	_, err := bounded(ctx, c.dist.Timeout, func(ctx context.Context) (bool, error) { return true, fn(ctx, keys) })
+	_, err := conc.Bounded(ctx, c.dist.Timeout, func(ctx context.Context) (bool, error) { return true, fn(ctx, keys) })
 	return c.report(op, keys, err)
 }
 
@@ -155,7 +127,8 @@ func (c *Cache[K, V]) keyName(k K, op string) keyName {
 	if c.reverse == nil {
 		return keyName{}
 	}
-	n, err := guarded(func() (string, error) { return c.dist.Codec.Key(k), nil })
+	var n string
+	err := conc.Protect(func() error { n = c.dist.Codec.Key(k); return nil })
 	return keyName{n, c.report(op, nil, err)}
 }
 
@@ -215,7 +188,7 @@ func (c *Cache[K, V]) readRemote(keys []K, calls []*call[V]) ([]K, []*call[V]) {
 		return keys, calls
 	}
 	start := c.now()
-	entries, err := bounded(c.loading, c.dist.Timeout, func(ctx context.Context) (map[string]RemoteEntry, error) { return c.dist.Remote.Get(ctx, names) })
+	entries, err := conc.Bounded(c.loading, c.dist.Timeout, func(ctx context.Context) (map[string]RemoteEntry, error) { return c.dist.Remote.Get(ctx, names) })
 	if err != nil {
 		c.report("get", names, err)
 		c.remoteMisses.Add(uint64(len(keys)))
@@ -234,7 +207,8 @@ func (c *Cache[K, V]) readRemote(keys []K, calls []*call[V]) ([]K, []*call[V]) {
 			ok = cl.remoteExpiry > c.now()
 		}
 		if ok && !e.Missing {
-			v, err := guarded(func() (V, error) { return c.dist.Codec.Decode(e.Value) })
+			var v V
+			err := conc.Protect(func() (err error) { v, err = c.dist.Codec.Decode(e.Value); return err })
 			if err != nil {
 				c.report("get", []string{n}, err)
 				bad = append(bad, n)
@@ -270,7 +244,8 @@ func (c *Cache[K, V]) writeRemote(keys []K, calls []*call[V], values map[K]V) {
 		}
 		e := RemoteEntry{Key: calls[i].name, Missing: !ok}
 		if ok {
-			data, err := guarded(func() ([]byte, error) { return c.dist.Codec.Encode(v) })
+			var data []byte
+			err := conc.Protect(func() (err error) { data, err = c.dist.Codec.Encode(v); return err })
 			if err != nil {
 				c.report("set", []string{e.Key}, err)
 				continue
