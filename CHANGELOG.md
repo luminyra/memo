@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+Released as `v0.9.0`.
+
 ### Changed
 
 - **Breaking:** the settings for sharing a cache between processes moved from `Config` into `Config.Distributed`, a `*DistributedConfig[K, V]`; nil keeps the cache local. Local cache and loader settings stay in `Config`. Migrate `Codec`, `Remote`, `RemoteTTL`, `Broadcaster` and `InvalidateRedelay` to the same names in `DistributedConfig`, `RemoteTimeout` to `DistributedConfig.Timeout` and `OnRemoteError` to `DistributedConfig.OnError`. A `DistributedConfig` with neither `Remote` nor `Broadcaster` is rejected by `New`. `New` copies it, so later changes to the caller's struct do not reach the cache.
