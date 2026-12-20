@@ -15,7 +15,11 @@ import (
 	redis "github.com/redis/go-redis/v9"
 )
 
+// RemoteConfig configures a [Remote]. Name identifies the cache and is
+// required; Prefix, when set, replaces the default "memo:<Name>:" key prefix.
 type RemoteConfig struct{ Name, Prefix string }
+
+// Remote is a [memo.Remote] backed by Redis.
 type Remote struct {
 	client redis.UniversalClient
 	prefix string
@@ -39,6 +43,8 @@ func (r *Remote) names(keys []string) []string {
 	return names
 }
 
+// Get reads the keys and their remaining TTLs in one transaction. Corrupt
+// entries are reported as misses and deleted on a best-effort basis.
 func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.RemoteEntry, error) {
 	out := make(map[string]memo.RemoteEntry, len(keys))
 	if len(keys) == 0 {
@@ -72,8 +78,13 @@ func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.Remote
 		}
 		out[keys[i]] = memo.RemoteEntry{Key: keys[i], Value: []byte(s[1:]), Missing: s[0] == 1, RemainingTTL: max(0, left)}
 	}
-	return out, r.Delete(ctx, bad)
+	// Removing corrupt entries is best effort: a failure must not turn the
+	// valid hits of this batch into misses, and the next read retries it.
+	_ = r.Delete(ctx, bad)
+	return out, nil
 }
+
+// Set stores the entries with ttl, or without expiry when ttl is not positive.
 func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.Duration) error {
 	pipe := r.client.Pipeline()
 	for _, e := range entries {
@@ -90,6 +101,8 @@ func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.D
 	_, err := pipe.Exec(ctx)
 	return err
 }
+
+// Delete removes the keys.
 func (r *Remote) Delete(ctx context.Context, keys []string) error {
 	if len(keys) == 0 {
 		return nil
@@ -97,7 +110,10 @@ func (r *Remote) Delete(ctx context.Context, keys []string) error {
 	return r.client.Del(ctx, r.names(keys)...).Err()
 }
 
+// BroadcasterConfig configures a [Broadcaster]. Name identifies the cache.
 type BroadcasterConfig struct{ Name string }
+
+// Broadcaster is a [memo.Broadcaster] over Redis pub/sub.
 type Broadcaster struct {
 	client      redis.UniversalClient
 	channel, id string
@@ -114,6 +130,8 @@ func NewBroadcaster(client redis.UniversalClient, cfg BroadcasterConfig) (*Broad
 	}
 	return &Broadcaster{client, "memo:invalidate:" + cfg.Name, rand.Text()}, nil
 }
+
+// Publish sends the keys to the other replicas. Keys must be valid UTF-8.
 func (b *Broadcaster) Publish(ctx context.Context, keys []string) error {
 	for _, k := range keys {
 		if !utf8.ValidString(k) {

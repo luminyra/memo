@@ -4,6 +4,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"github.com/luminyra/memo"
 	"os"
 	"sync/atomic"
@@ -117,5 +118,40 @@ func eventually(t *testing.T, ok func() bool) {
 			t.Fatal("timeout")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// failDel makes every DEL fail, to check that Get keeps its hits when the
+// cleanup of corrupt entries fails.
+type failDel struct{}
+
+func (failDel) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (failDel) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "del" {
+			cmd.SetErr(errors.New("del refused"))
+			return cmd.Err()
+		}
+		return next(ctx, cmd)
+	}
+}
+func (failDel) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func TestIntegrationGetKeepsHitsWhenCleanupFails(t *testing.T) {
+	ctx := t.Context()
+	client := redis.NewClient(&redis.Options{Addr: os.Getenv("MEMO_ADDR"), MaxRetries: -1})
+	defer client.Close()
+	eventually(t, func() bool { return client.Ping(ctx).Err() == nil })
+	remote, err := NewRemote(client, RemoteConfig{Name: "cleanup"})
+	check(t, err)
+	check(t, remote.Set(ctx, []memo.RemoteEntry{{Key: "good", Value: []byte("v")}}, time.Minute))
+	check(t, client.Set(ctx, remote.prefix+"corrupt", "bad", time.Minute).Err())
+	client.AddHook(failDel{})
+	entries, err := remote.Get(ctx, []string{"good", "corrupt"})
+	check(t, err)
+	if len(entries) != 1 || string(entries["good"].Value) != "v" {
+		t.Fatal(entries)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -58,7 +59,9 @@ func (c *Cache[K, V]) report(op string, keys []string, err error) error {
 		c.byOp[3].Add(1)
 	}
 	if fn := c.dist.OnError; fn != nil {
-		fn(op, keys, err)
+		if hookErr := conc.Protect(func() error { fn(op, keys, err); return nil }); hookErr != nil {
+			slog.Error("memo: OnError panicked", "op", op, "error", hookErr)
+		}
 	}
 	return fmt.Errorf("memo: %s: %w", op, err)
 }
@@ -80,17 +83,17 @@ func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
 		return nil
 	}
 	names := make([]string, 0, len(keys))
-	var keyErr error
+	var keyErrs []error
 	for _, k := range keys {
 		n := c.keyName(k, "delete")
 		if n.err != nil {
-			keyErr = n.err
+			keyErrs = append(keyErrs, n.err)
 			continue
 		}
 		names = append(names, n.value)
 	}
 	if len(names) == 0 {
-		return keyErr
+		return errors.Join(keyErrs...)
 	}
 	var del, pub error
 	if r := c.dist.Remote; r != nil {
@@ -109,7 +112,7 @@ func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
 			c.sent.Add(uint64(len(names)))
 		}
 	}
-	return errors.Join(keyErr, del, pub)
+	return errors.Join(append(keyErrs, del, pub)...)
 }
 
 // Reverse lookups release mu before taking a shard lock. Writers hold

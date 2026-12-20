@@ -11,7 +11,7 @@ import (
 
 func TestKeysAndLimits(t *testing.T) {
 	long := strings.Repeat("a", 192)
-	if encode("a b") != "YSBi" || len(encode(long)) != 66 || !strings.HasPrefix(encode(long), "h.") || encode(long) != encode(long) {
+	if encode("a b") != "YSBi" || len(encode(long)) != 66 || !strings.HasPrefix(encode(long), "h.") || encode(long) == encode(strings.Repeat("b", 192)) {
 		t.Fatal("key encoding")
 	}
 	if _, err := NewRemote(t.Context(), nil, RemoteConfig{}); err == nil {

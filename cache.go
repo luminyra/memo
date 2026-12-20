@@ -46,6 +46,8 @@ type Config[K comparable, V any] struct {
 	// stored load. A key cached as missing is weighed with the zero V. A
 	// negative cost counts as zero. Weigher runs outside the shard lock and must be
 	// concurrency safe. Without MaxCost, costs are only summed for Cache.Cost.
+	// A panic while weighing loaded values fails that load like a Loader
+	// panic; a panic in Set reaches its caller.
 	Weigher func(key K, value V) int64
 
 	// Policy selects the entry to evict when the cache is full. The zero
@@ -83,7 +85,7 @@ type Config[K comparable, V any] struct {
 	// failed load, including background reloads that no caller waits for.
 	// A Loader panic is passed to it as a [conc.Panic]. It runs on
 	// the loading goroutine after the waiters have been released, and must
-	// be safe for concurrent use.
+	// be safe for concurrent use. A panic in it is logged with [slog].
 	OnLoadError func(keys []K, err error)
 
 	// LoadTimeout bounds each Loader call: its context ends after this long,
@@ -151,7 +153,7 @@ type DistributedConfig[K comparable, V any] struct {
 
 	// OnError reports Remote and Broadcaster failures by operation: "get",
 	// "set", "delete" or "publish". It must be safe for concurrent use and
-	// return promptly.
+	// return promptly. A panic in it is logged with [slog].
 	OnError func(op string, keys []string, err error)
 }
 
@@ -738,13 +740,17 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 	if err != nil && err != ErrClosed {
 		err = fmt.Errorf("memo: load: %w", err)
 	}
+	var costs []int64
+	if err == nil && p == nil && c.cfg.Weigher != nil {
+		costs, p = c.weighLoaded(keys, values)
+	}
 	isObserved := false
 	for i, key := range keys {
 		cl := calls[i]
 		v, ok := values[key]
 		var cost int64
-		if err == nil && p == nil && (ok || c.cfg.CacheMissing) {
-			cost = c.weigh(key, v)
+		if costs != nil {
+			cost = costs[i]
 		}
 		sh := c.shardFor(key)
 		sh.mu.Lock()
@@ -777,11 +783,14 @@ func (c *Cache[K, V]) finishLoad(keys []K, calls []*call[V], values map[K]V, err
 		sh.mu.Unlock()
 	}
 	if c.cfg.OnLoadError != nil {
-		switch {
-		case p != nil:
-			c.cfg.OnLoadError(keys, *p)
-		case err != nil:
-			c.cfg.OnLoadError(keys, err)
+		reported := err
+		if p != nil {
+			reported = *p
+		}
+		if reported != nil {
+			if hookErr := conc.Protect(func() error { c.cfg.OnLoadError(keys, reported); return nil }); hookErr != nil {
+				slog.Error("memo: OnLoadError panicked", "keys", len(keys), "error", hookErr)
+			}
 		}
 		return
 	}
@@ -961,6 +970,25 @@ func (c *Cache[K, V]) Stats() Stats {
 }
 
 // weigh returns the cost of an entry, or 0 without a Weigher.
+// weighLoaded weighs the loaded values that will be stored, on the loading
+// goroutine. A Weigher panic is returned as a [conc.Panic] so that the load
+// fails for every waiter instead of ending the program.
+func (c *Cache[K, V]) weighLoaded(keys []K, values map[K]V) ([]int64, *conc.Panic) {
+	costs := make([]int64, len(keys))
+	err := conc.Protect(func() error {
+		for i, key := range keys {
+			if v, ok := values[key]; ok || c.cfg.CacheMissing {
+				costs[i] = c.weigh(key, v)
+			}
+		}
+		return nil
+	})
+	if p, ok := errors.AsType[*conc.Panic](err); ok {
+		return nil, p
+	}
+	return costs, nil
+}
+
 func (c *Cache[K, V]) weigh(key K, value V) int64 {
 	if c.cfg.Weigher == nil {
 		return 0

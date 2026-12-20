@@ -14,7 +14,11 @@ import (
 	nats "github.com/nats-io/nats.go"
 )
 
+// BroadcasterConfig configures a [Broadcaster]. Name identifies the cache;
+// Prefix, when set, replaces the default subject prefix.
 type BroadcasterConfig struct{ Name, Prefix string }
+
+// Broadcaster is a [memo.Broadcaster] over core NATS subjects.
 type Broadcaster struct {
 	nc          *nats.Conn
 	subject, id string

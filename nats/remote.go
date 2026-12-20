@@ -14,17 +14,24 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+// RemoteConfig configures a [Remote].
 type RemoteConfig struct {
-	Bucket   string
+	// Bucket names the JetStream KV bucket; it is required.
+	Bucket string
+	// Replicas and MaxBytes apply when Create makes the bucket.
 	Replicas int
 	MaxBytes int64
-	Create   bool
+	// Create makes the bucket when it does not exist yet.
+	Create bool
 	// MaxAge is the bucket TTL when creating on servers without per-message TTL.
 	MaxAge time.Duration
 	// RemoteTTL is the intended entry lifetime for fallback validation.
-	RemoteTTL   time.Duration
+	RemoteTTL time.Duration
+	// Concurrency bounds the parallel KV requests of one batch.
 	Concurrency int
 }
+
+// Remote is a [memo.Remote] backed by a NATS JetStream KV bucket.
 type Remote struct {
 	js      jetstream.JetStream
 	kv      jetstream.KeyValue
@@ -132,6 +139,7 @@ func (r *Remote) Get(ctx context.Context, keys []string) (map[string]memo.Remote
 	return out, err
 }
 
+// Set stores the entries, with a per-message TTL when the server supports it.
 func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.Duration) error {
 	if err := r.ValidateTTL(ttl); err != nil {
 		return err
@@ -151,6 +159,8 @@ func (r *Remote) Set(ctx context.Context, entries []memo.RemoteEntry, ttl time.D
 		return err
 	})
 }
+
+// Delete purges the keys from the bucket.
 func (r *Remote) Delete(ctx context.Context, keys []string) error {
 	var opts []jetstream.KVDeleteOpt
 	if r.perKey {

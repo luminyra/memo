@@ -6,6 +6,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.2, nats 0.3.1, redis 0.3.1] - 2026-12-20
+
+Released as `v0.9.2`, `nats/v0.3.1`, `redis/v0.3.1`.
+
+### Fixed
+
+- A `Weigher` panic while weighing loaded values no longer ends the program from the loading goroutine. It fails the load like a `Loader` panic: waiters re-panic with a `conc.Panic`, and a background reload reports it to `OnLoadError` or `slog`.
+- A panic in `Config.OnLoadError` or `DistributedConfig.OnError` is logged with `slog` instead of crashing the loading or background goroutine.
+- `Invalidate` returns every key that the `Codec` could not encode, joined with `errors.Join`, instead of only the last one.
+
+### redis
+
+- `Remote.Get` no longer drops the valid hits of a batch when deleting its corrupt entries fails; the cleanup is best effort and retried on the next read.
+- Add doc comments to the exported API.
+
+### nats
+
+- Add doc comments to the exported API and fix a key-encoding test that compared a value with itself.
+
 ## [0.9.1, nats 0.3.0, redis 0.3.0] - 2026-12-18
 
 Released as `v0.9.1`, `nats/v0.3.0`, `redis/v0.3.0`.
