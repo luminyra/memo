@@ -147,6 +147,23 @@ With `StaleWhileRevalidate`, an expired value is still returned for a grace peri
 memo.Config[int, Customer]{Capacity: 10_000, TTL: time.Minute, Loader: loadCustomers, StaleWhileRevalidate: 30 * time.Second}
 ```
 
+A failed reload leaves the value expired, so the next `Get` starts another one. Only one reload of a key runs at a time, but a database that is down often fails at once, and then nearly every `Get` of an expired key calls the loader. Put a circuit breaker around the loader, such as the one of [resil](https://github.com/luminyra/resil), to spare the database: readers keep the stale value for the grace period, and the loader goes through again after the breaker's cooldown.
+
+```go
+breaker, err := resil.NewBreaker(resil.BreakerConfig{Failures: 5, Cooldown: 5 * time.Second})
+if err != nil {
+	return err
+}
+guarded := func(ctx context.Context, ids []int) (map[int]Customer, error) {
+	return breaker.Get(ctx, func(ctx context.Context) (map[int]Customer, error) {
+		return loadCustomers(ctx, ids)
+	})
+}
+cfg := memo.Config[int, Customer]{Capacity: 10_000, TTL: time.Minute, Loader: guarded, StaleWhileRevalidate: 30 * time.Second}
+```
+
+While the breaker is open, a miss fails with `resil.ErrOpen` instead of waiting for the database.
+
 ### Spread out expirations
 
 Entries written at the same moment, for example at startup, would also expire at the same moment and hit the database together. `Jitter` shortens each TTL by a random fraction:

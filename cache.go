@@ -79,6 +79,12 @@ type Config[K comparable, V any] struct {
 	//
 	// GetMany reloads the expired keys it serves with a single Loader call,
 	// together with its misses.
+	//
+	// A failed reload leaves the value expired, so the next Get starts
+	// another. While the source of the values is down and fails at once,
+	// nearly every Get of an expired key calls the Loader. Wrap the Loader
+	// in a circuit breaker, such as github.com/luminyra/resil's Breaker, to
+	// spare the source.
 	StaleWhileRevalidate time.Duration
 
 	// OnLoadError, when set, is called with the keys and error of every

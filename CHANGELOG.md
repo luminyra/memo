@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Documentation
+
+- `StaleWhileRevalidate`: a loader that fails at once is called again by nearly every `Get` of an expired key. The README and the field's comment say so and show how to put a circuit breaker around the loader.
+
 ## [0.9.2, nats 0.3.1, redis 0.3.1] - 2026-12-20
 
 Released as `v0.9.2`, `nats/v0.3.1`, `redis/v0.3.1`.
