@@ -6,6 +6,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-28
+
+Released as `v0.9.4`.
+
+### Fixed
+
+- A `Loader` may sort or modify its key slice without mixing up values for batch callers, callers waiting on the same load, or the shared cache.
+- `Get` and `GetMany` serve stale entries within the configured grace period without starting a background reload if the request context has already ended.
+- Cache methods panic on keys that cannot compare equal to themselves, including NaN, before taking locks or changing any entry in a batch. Such keys could previously leave a load pending or break eviction.
+
 ## [0.9.3] - 2026-12-27
 
 Released as `v0.9.3`.
