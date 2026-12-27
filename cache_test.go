@@ -54,6 +54,45 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+func TestInvalidKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		key  any
+	}{
+		{"NaN", math.NaN()},
+		{"nested NaN", [1]float64{math.NaN()}},
+		{"unhashable", []int{1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := mustNew(t, Config[any, int]{Capacity: 1, Loader: func(context.Context, []any) (map[any]int, error) {
+				return map[any]int{"miss": 2}, nil
+			}})
+			c.Set("hit", 1)
+			for name, op := range map[string]func(){
+				"Set":        func() { c.Set(tt.key, 0) },
+				"Get":        func() { c.Get(t.Context(), tt.key) },
+				"Peek":       func() { c.Peek(tt.key) },
+				"Delete":     func() { c.Delete(tt.key) },
+				"GetMany":    func() { c.GetMany(t.Context(), []any{"miss", tt.key}) },
+				"Invalidate": func() { c.Invalidate(t.Context(), "hit", tt.key) },
+			} {
+				if catchPanic(op) == nil {
+					t.Fatalf("%s accepted an invalid key", name)
+				}
+			}
+			if !c.Has("hit") || c.Stats().Misses != 0 {
+				t.Fatal("a rejected batch changed the cache")
+			}
+			// No abandoned load should block the next read or eviction.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if v, ok, err := c.Get(ctx, "miss"); err != nil || !ok || v != 2 || c.Has("hit") {
+				t.Fatalf("Get after panic = %d, %t, %v", v, ok, err)
+			}
+		})
+	}
+}
+
 func TestTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := mustNew(t, Config[string, int]{Capacity: 10, TTL: time.Minute})
@@ -160,6 +199,36 @@ func TestGetManyBatchesMisses(t *testing.T) {
 	if got, err := noLoader.GetMany(t.Context(), []int{1, 2}); err != nil || !maps.Equal(got, map[int]string{1: "a"}) {
 		t.Errorf("GetMany without loader = %v, %v", got, err)
 	}
+}
+
+func TestLoaderCanSortKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := map[int]string{1: "Alice", 2: "Bob"}
+		release := make(chan struct{})
+		c := mustNew(t, Config[int, string]{Capacity: 10, Shards: 4, Loader: func(_ context.Context, keys []int) (map[int]string, error) {
+			slices.Sort(keys)
+			<-release
+			return want, nil
+		}})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if got, err := c.GetMany(t.Context(), []int{2, 1}); err != nil || !maps.Equal(got, want) {
+				t.Errorf("GetMany = %v, %v, want %v", got, err, want)
+			}
+		})
+		synctest.Wait()
+		wg.Go(func() {
+			if v, ok, err := c.Get(t.Context(), 1); err != nil || !ok || v != want[1] {
+				t.Errorf("joined Get = %q, %t, %v", v, ok, err)
+			}
+		})
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		if c.Stats().LoadSuccesses != 1 || !maps.Equal(maps.Collect(c.All()), want) {
+			t.Fatal("expected one batch with each value stored under its own key")
+		}
+	})
 }
 
 func TestGetManyErrors(t *testing.T) {
@@ -540,11 +609,19 @@ func TestLoaderAbnormalExit(t *testing.T) {
 		}
 	})
 	t.Run("panic in GetMany", func(t *testing.T) {
-		c := mustNew(t, Config[int, int]{Capacity: 10, Loader: func(context.Context, []int) (map[int]int, error) {
-			panic("batch bug")
+		var calls atomic.Int32
+		c := mustNew(t, Config[int, int]{Capacity: 10, Loader: func(_ context.Context, keys []int) (map[int]int, error) {
+			if calls.Add(1) == 1 {
+				clear(keys)
+				panic("batch bug")
+			}
+			return map[int]int{1: 10, 2: 20}, nil
 		}})
 		if p, ok := catchPanic(func() { _, _ = c.GetMany(t.Context(), []int{1, 2}) }).(conc.Panic); !ok || p.Value != "batch bug" {
 			t.Fatalf("GetMany panic = %#v", p)
+		}
+		if got, err := c.GetMany(t.Context(), []int{1, 2}); err != nil || !maps.Equal(got, map[int]int{1: 10, 2: 20}) {
+			t.Fatalf("GetMany after panic = %v, %v", got, err)
 		}
 	})
 }
@@ -582,6 +659,30 @@ func TestEndedContextStartsNoLoad(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatalf("loader calls = %d, want 0", calls.Load())
 	}
+}
+
+func TestEndedContextSkipsBackgroundReload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := mustNew(t, Config[int, int]{
+			Capacity: 2, TTL: time.Minute, StaleWhileRevalidate: time.Minute,
+			Loader: func(context.Context, []int) (map[int]int, error) { return nil, nil },
+		})
+		c.Set(1, 10)
+		c.Set(2, 20)
+		time.Sleep(90 * time.Second)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if v, ok, err := c.Get(ctx, 1); v != 10 || !ok || err != nil {
+			t.Fatalf("stale Get = %d, %t, %v", v, ok, err)
+		}
+		if got, err := c.GetMany(ctx, []int{2, 3}); !errors.Is(err, context.Canceled) || !maps.Equal(got, map[int]int{2: 20}) {
+			t.Fatalf("stale GetMany = %v, %v", got, err)
+		}
+		synctest.Wait()
+		if n := c.Stats().LoadSuccesses; n != 0 {
+			t.Fatalf("canceled callers started %d background reloads", n)
+		}
+	})
 }
 
 func TestCanceledWaitersLeave(t *testing.T) {

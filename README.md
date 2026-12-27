@@ -112,9 +112,11 @@ alice true
 
 Three things to notice:
 
-1. **The loader takes a slice of keys** and returns a map. A key missing from the map means "this customer does not exist", and `Get` then reports `found == false`.
+1. **The loader takes its own copy of the key slice** and returns a map. It may sort the slice in place. A key missing from the map means "this customer does not exist", and `Get` then reports `found == false`.
 2. **`Get` returns `(value, found, err)`.** `err` is the loader's error, or the context's error if you stop waiting.
 3. **Only `Capacity` is required**, or `MaxCost` with a `Weigher` for a cache bounded by size. Every other `Config` field is optional, and its zero value turns the feature off. `New` checks the whole configuration and returns an error if something does not make sense.
+
+Keys must compare equal to themselves. A NaN or an interface holding a slice causes a panic before the cache changes any entry, even in a batch.
 
 <p align="center">
   <a href="https://images.luminyra.dev/luminyra/github/memo/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/memo/demo.webp" alt="Ten goroutines read the same uncached key. One loader call provides the result, which later reads can retrieve from memory." width="760"></a>

@@ -76,6 +76,7 @@ func (c *Cache[K, V]) send(ctx context.Context, op string, keys []string, fn fun
 // With Remote, a second pass runs in the background by default. Its errors
 // go to DistributedConfig.OnError. Set DistributedConfig.InvalidateRedelay below zero to skip it.
 func (c *Cache[K, V]) Invalidate(ctx context.Context, keys ...K) error {
+	checkKeys(keys...)
 	for _, k := range keys {
 		c.remove(k, true)
 	}
