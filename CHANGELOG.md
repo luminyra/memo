@@ -6,6 +6,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.5, nats 0.3.2, redis 0.3.2] - 2026-12-29
+
+Released as `v0.9.5`, `nats/v0.3.2`, `redis/v0.3.2`.
+
+### Dependencies
+
+- [`memo`](https://github.com/luminyra/memo/compare/v0.9.4...v0.9.5) updates its Go module dependencies, including `conc v0.6.0`.
+- [`nats`](https://github.com/luminyra/memo/compare/nats/v0.3.1...nats/v0.3.2) updates its Go module dependencies, including `conc v0.6.0`, `memo v0.9.4`.
+- [`redis`](https://github.com/luminyra/memo/compare/redis/v0.3.1...redis/v0.3.2) updates its Go module dependencies, including `memo v0.9.4`.
+
 ## [0.9.4] - 2026-12-28
 
 Released as `v0.9.4`.
